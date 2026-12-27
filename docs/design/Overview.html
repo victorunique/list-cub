@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en-IE"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ListCub · Design guide</title>
+<link rel="stylesheet" href="assets/tokens.css"><link rel="icon" href="assets/listcub.svg">
+<style>
+*{box-sizing:border-box}body{font:17px/1.5 var(--body);background:var(--paper);color:var(--ink);max-width:1220px;margin:auto;padding:3vw 5vw 6vw}
+header,.brand{display:flex;align-items:center;justify-content:space-between;font-size:23px;font-weight:bold;gap:10px}
+h1,h2,h3{letter-spacing:-.04em;line-height:1.04;margin:0}h1{font-size:clamp(36px,6vw,72px);max-width:660px}
+h2{font-size:clamp(26px,4vw,36px);margin:56px 0 20px}
+a{display:inline-flex;align-items:center;justify-content:center;min-height:46px;color:var(--green);font-weight:bold;text-decoration:none}
+a:hover{text-decoration:underline}header a{font-size:16px;background:var(--green);color:white;padding:8px 18px;border-radius:14px}
+section{display:flex;align-items:center;gap:3vw;background:var(--mint);border-radius:26px;padding:4vw;margin:32px 0}
+section img{width:26%}section p{max-width:480px;margin:18px 0 0}
+nav,.swatches{display:grid;grid-template-columns:repeat(auto-fit,minmax(188px,1fr));gap:12px}
+nav a,.swatches div{background:white;border:1px solid var(--line);border-radius:14px;padding:15px;justify-content:space-between}
+nav a:after{content:'↗'}nav a:hover{background:var(--soft)}
+figure{margin:0}figure img{display:block;width:100%;border:1px solid var(--line);border-radius:20px}
+.swatches span{display:block;width:100%;height:64px;border-radius:10px;border:1px solid var(--line);margin-bottom:10px}code{display:block;color:var(--muted);font-size:14px}
+footer{padding:28px 0 0;color:var(--muted)}@media(max-width:600px){section{flex-direction:column-reverse;padding:26px;align-items:start}section img{width:110px}.swatches{grid-template-columns:1fr 1fr}.brand{font-size:20px}header a{padding:8px 12px;font-size:14px}}
+</style></head>
+<body><header><div class="brand"><img width="40" height="40" src="assets/listcub.svg" alt=""> ListCub</div><a href="index.html">Open prototype</a></header>
+<section><div><h1>One list for the whole family.</h1><p>Try buying two of the three cartons of milk. Finish the shop and see how the last carton stays on your list.</p></div><img src="assets/cub.png" alt="ListCub carrying a basket of groceries"></section>
+<h2>Try a screen</h2><p>Each link opens a fresh demo. Use 123456 for the sample passcode or PIN. Reload to reset.</p>
+<nav><a href="index.html#lock">Unlock</a><a href="index.html#lists">My lists</a><a href="index.html">Weekly shop</a><a href="index.html#quantity">Partial purchase</a><a href="index.html#finish">Finish shopping</a><a href="index.html#edit">Edit an item</a><a href="index.html#purchased">Purchased</a><a href="index.html#private">Private list</a><a href="index.html#offline">Offline</a><a href="index.html#settings">Settings</a><a href="index.html#empty">Empty list</a></nav>
+<h2>Mobile shopping</h2><figure><a href="previews/mobile.png"><img alt="Phone layout, partial purchase and end-of-shop confirmation" src="previews/mobile.png"></a></figure>
+<h2>Desktop planning</h2><figure><a href="previews/desktop.png"><img alt="Desktop shopping list layout with a persistent sidebar" src="previews/desktop.png"></a></figure>
+<h2>Colour palette</h2><div class="swatches" id="swatches"></div>
+<script>
+for(const key of ['paper','surface','mint','honey','butter','green','ink','muted','amber','danger']) {
+ const colour=getComputedStyle(document.documentElement).getPropertyValue('--'+key).trim()
+ document.getElementById('swatches').insertAdjacentHTML('beforeend','<div><span style="background:'+colour+'"></span><strong>'+key[0].toUpperCase()+key.slice(1)+'</strong><code>'+colour+'</code></div>')
+}
+</script>
+<footer>ListCub · v1.0 design reference. The layouts are illustrations. The prototype uses sample data only.</footer>
+</body></html>
