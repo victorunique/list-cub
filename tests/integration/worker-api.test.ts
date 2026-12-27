@@ -135,19 +135,45 @@ describe('Worker + D1 Integration Tests (Simplified Single-Role & ACCESS_PASSCOD
     expect(json.error.details.message).toContain('ACCESS_PASSCODE');
   });
 
-  it('Enforces rate limiting (429 + Retry-After) after 5 consecutive wrong logins', async () => {
+  it('Enforces 5-attempt progressive lockout (15m -> 1h), reports remainingAttempts & /bootstrap loginThrottle, blocks even valid passcode during lockout, and auto-clears on ACCESS_PASSCODE change', async () => {
     h = createTestHarness('001234');
-    let lastStatus = 0;
-    for (let i = 0; i < 5; i++) {
-      const attempt = await h.login('wrong-pass');
-      lastStatus = attempt.res.status;
-    }
-    expect(lastStatus).toBe(429);
 
-    // Advance past 30s backoff -> valid login succeeds
-    h.setNow(h.getNow() + 40);
-    const ok = await h.login('001234');
-    expect(ok.res.status).toBe(200);
+    // Failures 1..4 return 401 with remainingAttempts 4, 3, 2, 1
+    for (let i = 1; i <= 4; i++) {
+      const attempt = await h.login('wrong-pass');
+      expect(attempt.res.status).toBe(401);
+      expect(attempt.json.error.details.remainingAttempts).toBe(5 - i);
+      expect(attempt.json.error.details.maxAttempts).toBe(5);
+    }
+
+    // 5th failure immediately locks for 15 minutes (900s)
+    const fifth = await h.login('wrong-pass');
+    expect(fifth.res.status).toBe(429);
+    expect(fifth.json.error.retryAfter).toBe(900);
+    expect(fifth.json.error.details.remainingAttempts).toBe(0);
+
+    // /bootstrap reports active lockout so page reload preserves disabled countdown
+    const bootLocked = (await (await h.req('/api/v1/bootstrap')).json()) as any;
+    expect(bootLocked.loginThrottle).toEqual({
+      maxAttempts: 5,
+      remainingAttempts: 0,
+      retryAfter: 900,
+    });
+
+    // Even the correct passcode is blocked while locked out
+    const blockedValid = await h.login('001234');
+    expect(blockedValid.res.status).toBe(429);
+
+    // Advance past 15m -> 6th failure escalates lockout to 1 hour (3600s)
+    h.setNow(h.getNow() + 901);
+    const sixth = await h.login('wrong-pass');
+    expect(sixth.res.status).toBe(429);
+    expect(sixth.json.error.retryAfter).toBe(3600);
+
+    // Changing ACCESS_PASSCODE in Cloudflare auto-clears lockout so owner can log in immediately
+    h.setPasscode('NewSecret!2026');
+    const unlocked = await h.login('NewSecret!2026');
+    expect(unlocked.res.status).toBe(200);
   });
 
   it('Photos, Finish Shopping idempotency, Cron expiry, and Settings/Purge work under single user role', async () => {

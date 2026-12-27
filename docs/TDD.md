@@ -78,7 +78,7 @@ flowchart TD
 ### 2.2 会话、CSRF 与原子限流
 
 - 所有写请求校验同源 `Origin` 与绑定会话的 HMAC `X-CSRF-Token`；API 与照片统一 `Cache-Control: private, no-store`；全站开启 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer` 与严格 CSP。
-- 登录限流通过 `attempts` 表原子计数：10 分钟内同来源连续失败 5 次后从 30 秒倍增等待至 15 分钟，跨来源累计 20 次触发冷却，返回 `429` 与 `Retry-After`，不记录原始 IP 或密码输入。
+- 登录限流通过 `attempts` 表原子计数（默认最大尝试次数 `MAX_LOGIN_ATTEMPTS = 5`，24 小时滚动窗口）：第 1–4 次失败返回 `401` 与 `remainingAttempts`；第 5 次失败锁定 **15 分钟**，解封后再次失败升级为 **1 小时**，再失败升级为 **24 小时**；跨 IP 全局桶 15 分钟内累计 15 次失败触发全局 **15 分钟** 冷却，返回 `429` 与 `Retry-After`；`GET /api/v1/bootstrap` 同步下发只读 `loginThrottle`，刷新页面仍保持锁定倒计时；修改 `ACCESS_PASSCODE` 自动清空 `attempts` 锁定表。
 
 <a id="data"></a>
 

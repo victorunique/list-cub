@@ -74,13 +74,14 @@ export async function ensureInstanceSynced(
   }
 
   if (inst.passcode_fingerprint !== currentFp) {
-    await c.env.DB.prepare(
-      `UPDATE instance
-       SET passcode_fingerprint = ?1, auth_epoch = auth_epoch + 1
-       WHERE id = 1`,
-    )
-      .bind(currentFp)
-      .run();
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `UPDATE instance
+         SET passcode_fingerprint = ?1, auth_epoch = auth_epoch + 1
+         WHERE id = 1`,
+      ).bind(currentFp),
+      c.env.DB.prepare('DELETE FROM attempts'),
+    ]);
     inst = {
       ...inst,
       passcode_fingerprint: currentFp,

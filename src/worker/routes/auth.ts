@@ -17,7 +17,12 @@ import {
   verifyCsrfToken,
   type AppContext,
 } from '../http.js';
-import { checkRateLimit, recordRateLimitFailure, resetSourceRateLimit } from '../rate-limit.js';
+import {
+  checkRateLimit,
+  getLoginThrottleStatus,
+  recordRateLimitFailure,
+  resetSourceRateLimit,
+} from '../rate-limit.js';
 import type { AppVariables, Env } from '../types.js';
 
 export const authRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -33,11 +38,15 @@ authRoutes.get('/bootstrap', async (c) => {
   const now = c.get('now');
   const session = await loadActiveSession(c);
   if (!session) {
-    const csrfToken = await issueCsrfToken(c.env.ACCESS_PASSCODE, 'pre-session', now);
+    const [csrfToken, loginThrottle] = await Promise.all([
+      issueCsrfToken(c.env.ACCESS_PASSCODE, 'pre-session', now),
+      getLoginThrottleStatus(c),
+    ]);
     const body: BootstrapResponse = {
       authenticated: false,
       csrfToken,
       serverTime: now,
+      loginThrottle,
     };
     return c.json(body);
   }
@@ -69,7 +78,12 @@ authRoutes.post('/auth/session', async (c) => {
   if (!csrfOk) return apiError(c, 403, ErrorCode.NOT_AUTHORISED);
 
   const rl = await checkRateLimit(c, 'access-login', 'instance');
-  if (!rl.allowed) return apiError(c, 429, ErrorCode.RATE_LIMITED, { retryAfter: rl.retryAfter });
+  if (!rl.allowed) {
+    return apiError(c, 429, ErrorCode.RATE_LIMITED, {
+      retryAfter: rl.retryAfter,
+      details: { remainingAttempts: 0, maxAttempts: rl.maxAttempts },
+    });
+  }
 
   const parsed = sessionLoginRequestSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) {
@@ -78,11 +92,19 @@ authRoutes.post('/auth/session', async (c) => {
 
   const valid = await verifyPasscodeMatch(parsed.data.passcode, c.env.ACCESS_PASSCODE);
   if (!valid) {
-    const retryAfter = await recordRateLimitFailure(c, rl);
-    if (retryAfter > 0) {
-      return apiError(c, 429, ErrorCode.RATE_LIMITED, { retryAfter });
+    const fail = await recordRateLimitFailure(c, rl);
+    if (fail.retryAfter > 0) {
+      return apiError(c, 429, ErrorCode.RATE_LIMITED, {
+        retryAfter: fail.retryAfter,
+        details: { remainingAttempts: 0, maxAttempts: fail.maxAttempts },
+      });
     }
-    return apiError(c, 401, ErrorCode.NOT_AUTHORISED);
+    return apiError(c, 401, ErrorCode.NOT_AUTHORISED, {
+      details: {
+        remainingAttempts: fail.remainingAttempts,
+        maxAttempts: fail.maxAttempts,
+      },
+    });
   }
 
   await resetSourceRateLimit(c, rl);

@@ -22,6 +22,7 @@ import type {
   ItemDto,
   ListDirectoryEntry,
   ListSnapshotDto,
+  LoginThrottleStatus,
   SyncResponseDto,
 } from '@contracts/index';
 import {
@@ -88,6 +89,7 @@ interface UndoState {
 export function App() {
   const [phase, setPhase] = useState<'loading' | 'locked' | 'ready'>('loading');
   const [unlockMessage, setUnlockMessage] = useState('');
+  const [loginThrottle, setLoginThrottle] = useState<LoginThrottleStatus | undefined>(undefined);
   const [cachePartition, setCachePartition] = useState<string>('');
   const [defaultRetentionDays, setDefaultRetentionDays] = useState<number | null>(14);
 
@@ -378,6 +380,7 @@ export function App() {
       }
 
       if (!data.authenticated || !data.cachePartition) {
+        setLoginThrottle(data.loginThrottle);
         setPhase('locked');
         return;
       }
@@ -800,6 +803,7 @@ export function App() {
     return (
       <UnlockScreen
         message={unlockMessage}
+        initialThrottle={loginThrottle}
         onUnlocked={async (sess) => {
           api.setCsrfToken(sess.csrfToken);
           setCachePartition(sess.cachePartition);

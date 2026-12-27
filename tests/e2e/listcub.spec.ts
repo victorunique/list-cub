@@ -128,4 +128,38 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
       await expect(page.getByTestId('sync-status-btn')).toContainText('Synced', { timeout: 15_000 });
     }
   });
+
+  test('Passcode 5-attempt lockout disables input, shows live countdown, and persists across reload', async ({
+    page,
+  }, testInfo) => {
+    // Run lockout test only on the last project (narrow-mobile) so earlier projects are not rate-limited on 127.0.0.1
+    test.skip(testInfo.project.name !== 'narrow-mobile', 'Runs once at end of suite on shared local IP');
+
+    await page.goto('/');
+    await page.getByTestId('unlock-passcode-input').waitFor({ state: 'visible', timeout: 15_000 });
+
+    // 4 wrong attempts show remaining attempts 4, 3, 2, 1
+    for (let i = 1; i <= 4; i++) {
+      await page.getByTestId('unlock-passcode-input').fill('999999');
+      await page.getByTestId('unlock-submit-btn').click();
+      const expectedLeft = 5 - i;
+      await expect(page.getByTestId('unlock-error-box')).toContainText(
+        `${expectedLeft} ${expectedLeft === 1 ? 'attempt' : 'attempts'} left`,
+      );
+    }
+
+    // 5th wrong attempt triggers lockout banner, disables input & button
+    await page.getByTestId('unlock-passcode-input').fill('999999');
+    await page.getByTestId('unlock-submit-btn').click();
+    await expect(page.getByTestId('lockout-banner')).toBeVisible();
+    await expect(page.getByTestId('lockout-countdown')).toContainText(':');
+    await expect(page.getByTestId('unlock-passcode-input')).toBeDisabled();
+    await expect(page.getByTestId('unlock-submit-btn')).toBeDisabled();
+
+    // Reloading the page preserves server-driven lockout state
+    await page.reload();
+    await expect(page.getByTestId('lockout-banner')).toBeVisible();
+    await expect(page.getByTestId('unlock-passcode-input')).toBeDisabled();
+    await expect(page.getByTestId('unlock-submit-btn')).toBeDisabled();
+  });
 });

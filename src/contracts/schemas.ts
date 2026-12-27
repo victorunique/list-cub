@@ -85,6 +85,12 @@ export const deleteListSchema = z.object({
 
 // --- Whitelisted Response DTOs ---
 
+export interface LoginThrottleStatus {
+  maxAttempts: number;
+  remainingAttempts: number;
+  retryAfter: number;
+}
+
 export interface BootstrapResponse {
   authenticated: boolean;
   csrfToken: string;
@@ -92,6 +98,7 @@ export interface BootstrapResponse {
   cachePartition?: string;
   sessionExpiresAt?: number;
   defaultRetentionDays?: number;
+  loginThrottle?: LoginThrottleStatus;
 }
 
 export interface ListDirectoryEntry {

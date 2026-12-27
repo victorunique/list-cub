@@ -3,6 +3,7 @@ export interface Env {
   ASSETS?: Fetcher;
   ACCESS_PASSCODE: string;
   ALLOWED_ORIGINS?: string;
+  MAX_LOGIN_ATTEMPTS?: string;
 }
 
 export interface SessionContext {

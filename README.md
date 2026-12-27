@@ -68,7 +68,8 @@ Optionally set `ALLOWED_ORIGINS` (comma-separated, e.g. `https://listcub.example
 
 ## Changing Passcode, Upgrades & Privacy Boundaries
 
-- **Changing Passcode**: Update `ACCESS_PASSCODE` directly in Cloudflare Dashboard (**Settings → Variables and Secrets**) and save. ListCub automatically detects the change on the next request and immediately signs out all active sessions across all devices.
+- **Changing Passcode**: Update `ACCESS_PASSCODE` directly in Cloudflare Dashboard (**Settings → Variables and Secrets**) and save. ListCub automatically detects the change on the next request, immediately signs out all active sessions across all devices, and clears any active login lockouts.
+- **Brute-Force Protection (5-Attempt Lockout)**: By default (`MAX_LOGIN_ATTEMPTS=5`), 5 consecutive failed logins from the same IP trigger a progressive lockout (**15 min → 1 hour → 24 hours** over a 24-hour window), and 15 failures across all IPs within 15 minutes trigger a 15-minute global cooldown. For extra edge protection against high-volume bots without consuming Worker requests, you can also add a free **Cloudflare WAF Rate Limiting Rule** in your zone dashboard matching `POST /api/v1/auth/session` (e.g. 5 requests per 10 seconds → Block).
 - **Upgrades**: Pushing new commits to `main` runs `wrangler d1 migrations apply DB --remote && npx wrangler deploy`. Migrations are additive and never reset your database.
 - **Deletion vs. Platform Backups**: In-app deletions and expiry remove rows immediately from active D1 tables, but Cloudflare D1 Free includes a 7-day Time Travel window, and offline devices or downloaded JSON files retain their local copies until cleared or reconnected.
 
