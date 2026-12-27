@@ -106,13 +106,17 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
     await expect(page.getByTestId('to-buy-group')).not.toContainText('eggs');
     await expect(page.getByTestId('to-buy-group')).not.toContainText('Bread');
 
-    // 7. Desktop: verify simplified single-role Settings exposes Export/Import directly without Admin gate
+    // 7. Desktop: verify simplified single-role Settings, Sign out -> immediate Sign in without reload
     if (testInfo.project.name === 'desktop') {
       await page.getByTestId('settings-btn').click();
       await page.getByTestId('settings-modal').waitFor({ state: 'visible' });
       await expect(page.getByTestId('export-lists-btn')).toBeVisible();
       await expect(page.getByTestId('import-lists-btn')).toBeVisible();
-      await page.keyboard.press('Escape');
+      await page.getByTestId('sign-out-btn').click();
+      await page.getByTestId('unlock-passcode-input').waitFor({ state: 'visible' });
+      await page.getByTestId('unlock-passcode-input').fill(FAMILY_PASS);
+      await page.getByTestId('unlock-submit-btn').click();
+      await page.getByTestId('sync-status-btn').waitFor({ state: 'visible', timeout: 15_000 });
     }
 
     // 8. Mobile: offline shopping & automatic reconnect sync

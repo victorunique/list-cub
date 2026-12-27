@@ -438,6 +438,21 @@ export function App() {
     }
   }, [fetchDirectory, openList, replayOfflineQueue]);
 
+  /**
+   * Fetch a fresh pre-session CSRF token and current loginThrottle whenever
+   * transitioning from signed-in -> locked (Sign out, Lock app, Revoke all, or 401).
+   */
+  const refreshPreSessionState = useCallback(async () => {
+    if (!navigator.onLine) return;
+    try {
+      const { data } = await api.request<BootstrapResponse>('/api/v1/bootstrap');
+      api.setCsrfToken(data.csrfToken);
+      setLoginThrottle(data.loginThrottle);
+    } catch {
+      // ignore if offline
+    }
+  }, []);
+
   useEffect(() => {
     bootstrap();
   }, []);
@@ -1054,6 +1069,7 @@ export function App() {
               await setMetaValue('lockedFlag', true).catch(() => undefined);
               if (online) {
                 await api.request('/api/v1/auth/lock', { method: 'POST' }).catch(() => undefined);
+                await refreshPreSessionState();
               }
               setPhase('locked');
               setUnlockMessage('ListCub is locked.');
@@ -1668,6 +1684,7 @@ export function App() {
           await setMetaValue('lockedFlag', true).catch(() => undefined);
           if (online) {
             await api.request('/api/v1/auth/lock', { method: 'POST' }).catch(() => undefined);
+            await refreshPreSessionState();
           }
           setPhase('locked');
           setUnlockMessage('ListCub is locked.');
@@ -1677,6 +1694,7 @@ export function App() {
           wakeLockRef.current.release();
           if (online) {
             await api.request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined);
+            await refreshPreSessionState();
           }
           await clearAllOfflineData().catch(() => undefined);
           setQueuedOps([]);
@@ -1701,6 +1719,7 @@ export function App() {
         onForceRelogin={async (msg) => {
           revokeAllPhotos();
           await clearAllOfflineData().catch(() => undefined);
+          await refreshPreSessionState();
           setQueuedOps([]);
           setDirectory([]);
           setActiveList(null);
