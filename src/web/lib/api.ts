@@ -78,9 +78,6 @@ class ApiClient {
       body?: unknown;
       rawBody?: BodyInit;
       headers?: Record<string, string>;
-      listGrant?: string;
-      adminGrant?: string;
-      actionGrant?: string;
       idempotencyKey?: string;
       etag?: string;
       signal?: AbortSignal;
@@ -93,9 +90,6 @@ class ApiClient {
     if (this.csrfToken && method !== 'GET' && method !== 'HEAD') {
       headers['X-CSRF-Token'] = this.csrfToken;
     }
-    if (options.listGrant) headers['X-List-Grant'] = options.listGrant;
-    if (options.adminGrant) headers['X-Admin-Grant'] = options.adminGrant;
-    if (options.actionGrant) headers['X-Action-Grant'] = options.actionGrant;
     if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey;
     if (options.etag) headers['If-None-Match'] = options.etag;
 

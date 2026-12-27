@@ -1,11 +1,8 @@
 export interface Env {
   DB: D1Database;
   ASSETS?: Fetcher;
-  SERVER_PEPPER: string;
-  SETUP_TOKEN_HASH?: string;
-  SETUP_TOKEN_EXPIRES_AT?: string;
+  ACCESS_PASSCODE: string;
   ALLOWED_ORIGINS?: string;
-  PBKDF2_ITERATIONS_OVERRIDE?: string;
 }
 
 export interface SessionContext {

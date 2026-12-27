@@ -16,7 +16,6 @@
     "test:e2e": "playwright test",
     "db:migrate:local": "wrangler d1 migrations apply DB --local",
     "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
-    "setup:secrets": "node scripts/generate-setup.mjs",
     "deploy": "wrangler deploy"
   },
   "dependencies": {

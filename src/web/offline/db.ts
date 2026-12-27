@@ -78,14 +78,10 @@ export async function saveOrdinaryDirectory(
   partition: string,
   entries: ListDirectoryEntry[],
 ): Promise<void> {
-  // Whitelist filter: private entries only keep { id, privacy: 'private' }
-  const safeEntries: ListDirectoryEntry[] = entries.map((e) =>
-    e.privacy === 'private' ? { id: e.id, privacy: 'private' } : e,
-  );
   const db = await openDb();
   try {
     const tx = db.transaction('meta', 'readwrite');
-    tx.objectStore('meta').put({ key: `dir:${partition}`, value: safeEntries } satisfies StoredMeta);
+    tx.objectStore('meta').put({ key: `dir:${partition}`, value: entries } satisfies StoredMeta);
     await txDone(tx);
   } finally {
     db.close();
@@ -107,9 +103,6 @@ export async function saveOrdinaryListSnapshot(
   partition: string,
   snapshot: ListSnapshotDto,
 ): Promise<void> {
-  if (snapshot.privacy !== 'ordinary') {
-    throw new Error('Refusing to persist private list to IndexedDB');
-  }
   const db = await openDb();
   try {
     const tx = db.transaction('lists', 'readwrite');
@@ -154,17 +147,14 @@ export async function deleteOrdinaryListSnapshot(partition: string, listId: stri
 }
 
 /**
- * Atomically update the cached ordinary list snapshot AND enqueue the offline progress op
- * in the same IndexedDB transaction (TDD §6.2).
+ * Atomically update the cached list snapshot AND enqueue the offline progress op
+ * in the same IndexedDB transaction.
  */
 export async function commitOfflineProgressOp(
   partition: string,
   updatedSnapshot: ListSnapshotDto,
   op: QueuedProgressOp,
 ): Promise<void> {
-  if (updatedSnapshot.privacy !== 'ordinary') {
-    throw new Error('Refusing to queue offline op for private list');
-  }
   const db = await openDb();
   try {
     const tx = db.transaction(['lists', 'queue'], 'readwrite');

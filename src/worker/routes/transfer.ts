@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { ErrorCode, credentialPayloadSchema } from '../../contracts/index.js';
+import { ErrorCode } from '../../contracts/index.js';
 import {
   TRANSFER_FORMAT,
   TRANSFER_VERSION,
@@ -11,8 +11,8 @@ import {
   type TransferDocumentV1,
   type TransferListV1,
 } from '../../domain/index.js';
-import { requireAdminGrant, requireSession } from '../auth.js';
-import { computeCredentialVerifier, computeRequestFingerprint, randomId, sha256Hex } from '../crypto.js';
+import { requireSession } from '../auth.js';
+import { computeRequestFingerprint, randomId } from '../crypto.js';
 import { apiError } from '../http.js';
 import type { AppVariables, Env } from '../types.js';
 
@@ -20,40 +20,34 @@ export const transferRoutes = new Hono<{ Bindings: Env; Variables: AppVariables 
 
 const exportRequestSchema = z.object({
   listIds: z.array(z.string().min(1).max(64)).min(1).max(100),
-  privateGrants: z.record(z.string(), z.string()).optional(),
 });
 
 const importSingleListSchema = z.object({
   jobKey: z.string().min(8).max(64),
   listIndex: z.number().int().min(0).max(500),
   overrideName: z.string().trim().min(1).max(120).optional(),
-  pin: credentialPayloadSchema.optional(),
   document: z.unknown(),
 });
 
 /**
- * POST /api/v1/admin/export
- * Whitelisted JSON v1 export. Admin grant required.
- * Every private list MUST have a valid PIN grant for the current session; expired lists are excluded.
+ * POST /api/v1/transfer/export
+ * Whitelisted JSON v1 export for any signed-in family user.
  */
-transferRoutes.post('/admin/export', async (c) => {
+transferRoutes.post('/transfer/export', async (c) => {
   const auth = await requireSession(c, { requireCsrf: true });
   if ('error' in auth) return auth.error;
-
-  const admin = await requireAdminGrant(c, auth.session);
-  if ('error' in admin) return admin.error;
 
   const parsed = exportRequestSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return apiError(c, 400, ErrorCode.INVALID_INPUT);
 
   const now = c.get('now');
-  const { listIds, privateGrants } = parsed.data;
+  const { listIds } = parsed.data;
   const exportedLists: TransferListV1[] = [];
   let untitledTotal = 0;
 
   for (const listId of listIds) {
     const list = await c.env.DB.prepare(
-      `SELECT id, name, privacy, retention_days, modified_at, expires_at
+      `SELECT id, name, retention_days, modified_at, expires_at
        FROM lists
        WHERE id = ?1 AND (expires_at IS NULL OR expires_at > ?2)`,
     )
@@ -61,7 +55,6 @@ transferRoutes.post('/admin/export', async (c) => {
       .first<{
         id: string;
         name: string;
-        privacy: 'ordinary' | 'private';
         retention_days: number | null;
         modified_at: number;
         expires_at: number | null;
@@ -69,26 +62,6 @@ transferRoutes.post('/admin/export', async (c) => {
 
     if (!list) {
       return apiError(c, 404, ErrorCode.RESOURCE_UNAVAILABLE);
-    }
-
-    if (list.privacy === 'private') {
-      const rawGrant = privateGrants?.[list.id];
-      if (!rawGrant) {
-        return apiError(c, 403, ErrorCode.NOT_AUTHORISED);
-      }
-      const digest = await sha256Hex(rawGrant);
-      const validGrant = await c.env.DB.prepare(
-        `SELECT g.digest
-         FROM grants AS g
-         JOIN list_pins AS p ON p.list_id = g.list_id AND p.pin_rev = g.pin_rev
-         WHERE g.digest = ?1 AND g.session_hash = ?2 AND g.scope = 'list'
-           AND g.list_id = ?3 AND g.used_at IS NULL AND g.expires_at > ?4`,
-      )
-        .bind(digest, auth.session.tokenHash, list.id, now)
-        .first();
-      if (!validGrant) {
-        return apiError(c, 403, ErrorCode.NOT_AUTHORISED);
-      }
     }
 
     const items = await c.env.DB.prepare(
@@ -126,7 +99,7 @@ transferRoutes.post('/admin/export', async (c) => {
 
     exportedLists.push({
       name: list.name,
-      private: list.privacy === 'private',
+      private: false,
       retentionDays: list.retention_days,
       modifiedAt: new Date(list.modified_at * 1000).toISOString(),
       items: mappedItems,
@@ -147,15 +120,11 @@ transferRoutes.post('/admin/export', async (c) => {
 });
 
 /**
- * POST /api/v1/admin/import/validate
- * Pre-flight validation & preview without mutating business tables.
+ * POST /api/v1/transfer/import/validate
  */
-transferRoutes.post('/admin/import/validate', async (c) => {
+transferRoutes.post('/transfer/import/validate', async (c) => {
   const auth = await requireSession(c, { requireCsrf: true });
   if ('error' in auth) return auth.error;
-
-  const admin = await requireAdminGrant(c, auth.session);
-  if ('error' in admin) return admin.error;
 
   const rawText = await c.req.text();
   const rawByteLength = new TextEncoder().encode(rawText).byteLength;
@@ -176,25 +145,21 @@ transferRoutes.post('/admin/import/validate', async (c) => {
     });
   }
 
-  // Check duplicate names against existing non-expired ordinary lists only
-  // (Never leak locked private list names via duplicate detection! FR-PRIV-02)
-  const existingOrdinary = await c.env.DB.prepare(
-    `SELECT name FROM lists
-     WHERE privacy = 'ordinary' AND (expires_at IS NULL OR expires_at > ?1)`,
+  const existing = await c.env.DB.prepare(
+    `SELECT name FROM lists WHERE expires_at IS NULL OR expires_at > ?1`,
   )
     .bind(now)
     .all<{ name: string }>();
-  const existingNames = new Set(existingOrdinary.results.map((r) => r.name.trim().toLowerCase()));
+  const existingNames = new Set(existing.results.map((r) => r.name.trim().toLowerCase()));
 
   const preview = validation.validatedLists.map((v) => ({
     index: v.index,
     name: v.list.name,
-    private: v.list.private,
     itemCount: v.list.items.length,
     retentionDays: v.list.retentionDays,
     modifiedAt: v.list.modifiedAt,
     expired: v.expired,
-    duplicateName: !v.list.private && existingNames.has(v.list.name.trim().toLowerCase()),
+    duplicateName: existingNames.has(v.list.name.trim().toLowerCase()),
     untitledCount: v.untitledCount,
   }));
 
@@ -205,22 +170,17 @@ transferRoutes.post('/admin/import/validate', async (c) => {
 });
 
 /**
- * POST /api/v1/admin/import
- * Commits a single validated list atomically as a new independent copy.
- * Deduplicates retries by (jobKey, listIndex) via receipts table.
+ * POST /api/v1/transfer/import
  */
-transferRoutes.post('/admin/import', async (c) => {
+transferRoutes.post('/transfer/import', async (c) => {
   const auth = await requireSession(c, { requireCsrf: true });
   if ('error' in auth) return auth.error;
-
-  const admin = await requireAdminGrant(c, auth.session);
-  if ('error' in admin) return admin.error;
 
   const parsed = importSingleListSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return apiError(c, 400, ErrorCode.INVALID_INPUT);
 
   const now = c.get('now');
-  const { jobKey, listIndex, overrideName, pin, document } = parsed.data;
+  const { jobKey, listIndex, overrideName, document } = parsed.data;
   const validation = validateTransferDocument(document, now);
   if (!validation.ok) {
     return apiError(c, 422, ErrorCode.INVALID_INPUT, {
@@ -237,12 +197,6 @@ transferRoutes.post('/admin/import', async (c) => {
     return c.json({ status: 'skipped_expired', index: listIndex });
   }
 
-  if (target.list.private && !pin) {
-    return apiError(c, 400, ErrorCode.INVALID_INPUT, {
-      details: { message: 'A new PIN is required for every imported private list.' },
-    });
-  }
-
   const finalName = (overrideName ?? target.list.name).trim();
   if (!finalName) {
     return apiError(c, 400, ErrorCode.INVALID_INPUT);
@@ -250,10 +204,10 @@ transferRoutes.post('/admin/import', async (c) => {
 
   const requestId = `imp:${jobKey}:${listIndex}`;
   const fingerprint = await computeRequestFingerprint(
-    c.env.SERVER_PEPPER,
+    c.env.ACCESS_PASSCODE,
     'import_list',
     requestId,
-    { finalName, private: target.list.private, itemCount: target.list.items.length },
+    { finalName, itemCount: target.list.items.length },
   );
 
   const existingReceipt = await c.env.DB.prepare(
@@ -269,20 +223,17 @@ transferRoutes.post('/admin/import', async (c) => {
     return apiError(c, 409, ErrorCode.KEY_REUSED);
   }
 
-  // Reject overwriting an existing ordinary list with the same name
-  if (!target.list.private) {
-    const clash = await c.env.DB.prepare(
-      `SELECT id FROM lists
-       WHERE privacy = 'ordinary' AND lower(trim(name)) = lower(trim(?1))
-         AND (expires_at IS NULL OR expires_at > ?2)`,
-    )
-      .bind(finalName, now)
-      .first();
-    if (clash) {
-      return apiError(c, 409, ErrorCode.DUPLICATE_ITEMS, {
-        details: { message: 'A list with this name already exists. Choose a new name.' },
-      });
-    }
+  const clash = await c.env.DB.prepare(
+    `SELECT id FROM lists
+     WHERE lower(trim(name)) = lower(trim(?1))
+       AND (expires_at IS NULL OR expires_at > ?2)`,
+  )
+    .bind(finalName, now)
+    .first();
+  if (clash) {
+    return apiError(c, 409, ErrorCode.DUPLICATE_ITEMS, {
+      details: { message: 'A list with this name already exists. Choose a new name.' },
+    });
   }
 
   const newListId = randomId('lst');
@@ -298,11 +249,10 @@ transferRoutes.post('/admin/import', async (c) => {
     ).bind(requestId, fingerprint, newListId, now),
     c.env.DB.prepare(
       `INSERT INTO lists (id, name, privacy, revision, round, retention_days, modified_at, expires_at, created_at, sort_order)
-       VALUES (?1, ?2, ?3, 1, 1, ?4, ?5, ?6, ?7, ?8)`,
+       VALUES (?1, ?2, 'ordinary', 1, 1, ?3, ?4, ?5, ?6, ?7)`,
     ).bind(
       newListId,
       finalName,
-      target.list.private ? 'private' : 'ordinary',
       target.list.retentionDays,
       target.modifiedAtSec,
       target.expiresAtSec,
@@ -311,22 +261,6 @@ transferRoutes.post('/admin/import', async (c) => {
     ),
     c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'),
   ];
-
-  if (target.list.private && pin) {
-    const verifier = await computeCredentialVerifier(c.env.SERVER_PEPPER, {
-      purpose: 'list',
-      targetId: newListId,
-      salt: pin.salt,
-      derivedKey: pin.derivedKey,
-      schemeVersion: pin.schemeVersion,
-    });
-    stmts.push(
-      c.env.DB.prepare(
-        `INSERT INTO list_pins (list_id, salt, verifier, scheme_version, pin_rev)
-         VALUES (?1, ?2, ?3, ?4, 1)`,
-      ).bind(newListId, pin.salt, verifier, pin.schemeVersion),
-    );
-  }
 
   for (let i = 0; i < target.list.items.length; i++) {
     const item = target.list.items[i]!;

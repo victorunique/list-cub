@@ -1,5 +1,6 @@
-import { ErrorCode } from '../contracts/index.js';
-import { sha256Hex } from './crypto.js';
+import { ErrorCode, isValidAccessPasscode } from '../contracts/index.js';
+import { DEFAULT_RETENTION_DAYS } from '../domain/index.js';
+import { computePasscodeFingerprint, randomId, sha256Hex } from './crypto.js';
 import {
   apiError,
   getSessionTokenFromRequest,
@@ -9,7 +10,91 @@ import {
 } from './http.js';
 import type { SessionContext } from './types.js';
 
+export interface InstanceRow {
+  id: number;
+  auth_epoch: number;
+  public_rev: number;
+  default_days: number | null;
+  cache_partition: string;
+  passcode_fingerprint: string | null;
+}
+
+/**
+ * Ensures the singleton instance(id=1) exists and its passcode_fingerprint matches
+ * env.ACCESS_PASSCODE. When the deployer updates ACCESS_PASSCODE in Cloudflare Dashboard,
+ * auth_epoch is automatically incremented to immediately invalidate all prior sessions.
+ */
+export async function ensureInstanceSynced(
+  c: AppContext,
+): Promise<{ instance: InstanceRow } | { error: Response }> {
+  if (!c.env.DB) {
+    return {
+      error: apiError(c, 503, ErrorCode.TEMPORARILY_UNAVAILABLE, {
+        details: { message: 'D1 database binding "DB" is not configured on this Worker.' },
+      }),
+    };
+  }
+  if (!c.env.ACCESS_PASSCODE || !isValidAccessPasscode(c.env.ACCESS_PASSCODE)) {
+    return {
+      error: apiError(c, 503, ErrorCode.TEMPORARILY_UNAVAILABLE, {
+        details: {
+          message:
+            'Worker Secret "ACCESS_PASSCODE" (6–128 characters) is not configured. Add it in Cloudflare Dashboard → Worker Settings → Variables and Secrets.',
+        },
+      }),
+    };
+  }
+
+  const now = c.get('now');
+  const currentFp = await computePasscodeFingerprint(c.env.ACCESS_PASSCODE);
+
+  let inst = await c.env.DB.prepare(
+    'SELECT id, auth_epoch, public_rev, default_days, cache_partition, passcode_fingerprint FROM instance WHERE id = 1',
+  ).first<InstanceRow>();
+
+  if (!inst) {
+    const cachePartition = randomId('p');
+    try {
+      await c.env.DB.prepare(
+        `INSERT INTO instance (id, auth_epoch, public_rev, default_days, cache_partition, passcode_fingerprint, created_at)
+         VALUES (1, 1, 1, ?1, ?2, ?3, ?4)`,
+      )
+        .bind(DEFAULT_RETENTION_DAYS, cachePartition, currentFp, now)
+        .run();
+    } catch {
+      // Concurrent first request won the insert race — re-read below
+    }
+    inst = await c.env.DB.prepare(
+      'SELECT id, auth_epoch, public_rev, default_days, cache_partition, passcode_fingerprint FROM instance WHERE id = 1',
+    ).first<InstanceRow>();
+    if (!inst) {
+      return { error: apiError(c, 500, ErrorCode.TEMPORARILY_UNAVAILABLE) };
+    }
+    return { instance: inst };
+  }
+
+  if (inst.passcode_fingerprint !== currentFp) {
+    await c.env.DB.prepare(
+      `UPDATE instance
+       SET passcode_fingerprint = ?1, auth_epoch = auth_epoch + 1
+       WHERE id = 1`,
+    )
+      .bind(currentFp)
+      .run();
+    inst = {
+      ...inst,
+      passcode_fingerprint: currentFp,
+      auth_epoch: inst.auth_epoch + 1,
+    };
+  }
+
+  return { instance: inst };
+}
+
 export async function loadActiveSession(c: AppContext): Promise<SessionContext | null> {
+  const synced = await ensureInstanceSynced(c);
+  if ('error' in synced) return null;
+
   const rawToken = getSessionTokenFromRequest(c);
   if (!rawToken) return null;
 
@@ -17,10 +102,8 @@ export async function loadActiveSession(c: AppContext): Promise<SessionContext |
   const now = c.get('now');
 
   const row = await c.env.DB.prepare(
-    `SELECT s.token_hash, s.epoch, s.expires_at, s.revoked_at,
-            i.auth_epoch, i.public_rev, i.cache_partition, i.default_days
+    `SELECT s.token_hash, s.epoch, s.expires_at, s.revoked_at
      FROM sessions AS s
-     JOIN instance AS i ON i.id = 1
      WHERE s.token_hash = ?1`,
   )
     .bind(tokenHash)
@@ -29,25 +112,21 @@ export async function loadActiveSession(c: AppContext): Promise<SessionContext |
       epoch: number;
       expires_at: number;
       revoked_at: number | null;
-      auth_epoch: number;
-      public_rev: number;
-      cache_partition: string;
-      default_days: number | null;
     }>();
 
   if (!row) return null;
   if (row.revoked_at !== null) return null;
   if (row.expires_at <= now) return null;
-  if (row.epoch !== row.auth_epoch) return null;
+  if (row.epoch !== synced.instance.auth_epoch) return null;
 
   return {
     tokenHash: row.token_hash,
     epoch: row.epoch,
     expiresAt: row.expires_at,
-    authEpoch: row.auth_epoch,
-    publicRev: row.public_rev,
-    cachePartition: row.cache_partition,
-    defaultDays: row.default_days,
+    authEpoch: synced.instance.auth_epoch,
+    publicRev: synced.instance.public_rev,
+    cachePartition: synced.instance.cache_partition,
+    defaultDays: synced.instance.default_days,
   };
 }
 
@@ -55,6 +134,9 @@ export async function requireSession(
   c: AppContext,
   options: { requireCsrf?: boolean } = {},
 ): Promise<{ session: SessionContext } | { error: Response }> {
+  const synced = await ensureInstanceSynced(c);
+  if ('error' in synced) return { error: synced.error };
+
   const session = await loadActiveSession(c);
   if (!session) {
     return { error: apiError(c, 401, ErrorCode.SESSION_EXPIRED) };
@@ -72,82 +154,4 @@ export async function requireSession(
   }
 
   return { session };
-}
-
-export async function requireAdminGrant(
-  c: AppContext,
-  session: SessionContext,
-): Promise<{ grantDigest: string } | { error: Response }> {
-  const rawGrant = c.req.header('x-admin-grant');
-  if (!rawGrant) {
-    return { error: apiError(c, 403, ErrorCode.NOT_AUTHORISED) };
-  }
-  const digest = await sha256Hex(rawGrant);
-  const now = c.get('now');
-
-  const row = await c.env.DB.prepare(
-    `SELECT digest FROM grants
-     WHERE digest = ?1 AND session_hash = ?2 AND scope = 'admin'
-       AND used_at IS NULL AND expires_at > ?3`,
-  )
-    .bind(digest, session.tokenHash, now)
-    .first<{ digest: string }>();
-
-  if (!row) {
-    return { error: apiError(c, 403, ErrorCode.NOT_AUTHORISED) };
-  }
-  return { grantDigest: digest };
-}
-
-export async function verifyAndConsumeActionGrant(
-  c: AppContext,
-  session: SessionContext,
-  action: string,
-  targetListId?: string,
-): Promise<{ grantDigest: string } | { error: Response }> {
-  const rawGrant = c.req.header('x-action-grant');
-  if (!rawGrant) {
-    return { error: apiError(c, 403, ErrorCode.NOT_AUTHORISED) };
-  }
-  const digest = await sha256Hex(rawGrant);
-  const now = c.get('now');
-
-  const res = await c.env.DB.prepare(
-    `UPDATE grants
-     SET used_at = ?1
-     WHERE digest = ?2 AND session_hash = ?3 AND scope = 'action'
-       AND action = ?4
-       AND ((?5 IS NULL AND list_id IS NULL) OR list_id = ?5)
-       AND used_at IS NULL AND expires_at > ?1`,
-  )
-    .bind(now, digest, session.tokenHash, action, targetListId ?? null)
-    .run();
-
-  if ((res.meta.changes ?? 0) !== 1) {
-    return { error: apiError(c, 403, ErrorCode.NOT_AUTHORISED) };
-  }
-  return { grantDigest: digest };
-}
-
-export async function verifyListGrant(
-  c: AppContext,
-  session: SessionContext,
-  listId: string,
-): Promise<{ grantDigest: string } | null> {
-  const rawGrant = c.req.header('x-list-grant');
-  if (!rawGrant) return null;
-  const digest = await sha256Hex(rawGrant);
-  const now = c.get('now');
-
-  const row = await c.env.DB.prepare(
-    `SELECT g.digest
-     FROM grants AS g
-     JOIN list_pins AS p ON p.list_id = g.list_id AND p.pin_rev = g.pin_rev
-     WHERE g.digest = ?1 AND g.session_hash = ?2 AND g.scope = 'list'
-       AND g.list_id = ?3 AND g.used_at IS NULL AND g.expires_at > ?4`,
-  )
-    .bind(digest, session.tokenHash, listId, now)
-    .first<{ digest: string }>();
-
-  return row ? { grantDigest: digest } : null;
 }

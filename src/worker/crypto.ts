@@ -80,71 +80,41 @@ export function timingSafeEqualStrings(a: string, b: string): boolean {
 }
 
 /**
- * Compute canonical HMAC-SHA-256 verifier for a client PBKDF2-derived credential key (TDD §2.1).
+ * Derive an internal HMAC signing key from ACCESS_PASSCODE so no separate SERVER_PEPPER secret is required.
  */
-export async function computeCredentialVerifier(
-  pepper: string,
-  params: {
-    purpose: 'access' | 'admin' | 'list';
-    targetId: string;
-    salt: string;
-    derivedKey: string;
-    schemeVersion: number;
-  },
-): Promise<string> {
-  const canonical = [
-    'listcub-cred-v1',
-    params.purpose,
-    params.targetId,
-    String(params.schemeVersion),
-    params.salt,
-    params.derivedKey,
-  ].join('|');
-  return hmacSha256Hex(pepper, canonical);
+export async function deriveInternalSigningKey(accessPasscode: string): Promise<string> {
+  return sha256Hex(`listcub-internal-hmac-v1|${accessPasscode}`);
 }
 
-export async function verifyCredentialVerifier(
-  pepper: string,
-  params: {
-    purpose: 'access' | 'admin' | 'list';
-    targetId: string;
-    salt: string;
-    derivedKey: string;
-    schemeVersion: number;
-  },
-  storedVerifierHex: string,
+/**
+ * Compute a non-reversible fingerprint of ACCESS_PASSCODE to detect secret rotation in Cloudflare Dashboard.
+ */
+export async function computePasscodeFingerprint(accessPasscode: string): Promise<string> {
+  return sha256Hex(`listcub-passcode-fp-v1|${accessPasscode}`);
+}
+
+/**
+ * Constant-time verification of a submitted passcode against ACCESS_PASSCODE.
+ * Hashing both inputs first prevents length-oracle timing leaks.
+ */
+export async function verifyPasscodeMatch(
+  submitted: string,
+  configured: string,
 ): Promise<boolean> {
-  const canonical = [
-    'listcub-cred-v1',
-    params.purpose,
-    params.targetId,
-    String(params.schemeVersion),
-    params.salt,
-    params.derivedKey,
-  ].join('|');
-  return verifyHmacSha256Hex(pepper, canonical, storedVerifierHex);
-}
-
-export async function computeRecoveryVerifier(pepper: string, recoveryCode: string): Promise<string> {
-  const normalized = recoveryCode.trim();
-  return hmacSha256Hex(pepper, `listcub-recovery-v1|${normalized}`);
-}
-
-export async function verifyRecoveryVerifier(
-  pepper: string,
-  recoveryCode: string,
-  storedVerifierHex: string,
-): Promise<boolean> {
-  const normalized = recoveryCode.trim();
-  return verifyHmacSha256Hex(pepper, `listcub-recovery-v1|${normalized}`, storedVerifierHex);
+  const [a, b] = await Promise.all([
+    sha256Hex(`listcub-login-v1|${submitted}`),
+    sha256Hex(`listcub-login-v1|${configured}`),
+  ]);
+  return timingSafeEqualStrings(a, b);
 }
 
 export async function computeRequestFingerprint(
-  pepper: string,
+  accessPasscode: string,
   action: string,
   scopeId: string,
   payload: unknown,
 ): Promise<string> {
+  const key = await deriveInternalSigningKey(accessPasscode);
   const canonical = JSON.stringify({ action, scopeId, payload });
-  return hmacSha256Hex(pepper, `listcub-req-v1|${canonical}`);
+  return hmacSha256Hex(key, `listcub-req-v1|${canonical}`);
 }

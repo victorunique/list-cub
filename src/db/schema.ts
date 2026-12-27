@@ -6,6 +6,7 @@ export const instanceTable = sqliteTable('instance', {
   publicRev: integer('public_rev').notNull().default(1),
   defaultDays: integer('default_days').default(14),
   cachePartition: text('cache_partition').notNull(),
+  passcodeFingerprint: text('passcode_fingerprint'),
   createdAt: integer('created_at').notNull(),
 });
 

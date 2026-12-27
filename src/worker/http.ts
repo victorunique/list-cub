@@ -1,6 +1,6 @@
 import type { Context } from 'hono';
 import { ErrorCode, type ErrorCodeType, type ApiErrorBody } from '../contracts/index.js';
-import { hmacSha256Hex, verifyHmacSha256Hex } from './crypto.js';
+import { deriveInternalSigningKey, hmacSha256Hex, verifyHmacSha256Hex } from './crypto.js';
 import type { AppVariables, Env } from './types.js';
 
 export type AppContext = Context<{ Bindings: Env; Variables: AppVariables }>;
@@ -8,19 +8,12 @@ export type AppContext = Context<{ Bindings: Env; Variables: AppVariables }>;
 export const SESSION_COOKIE_PROD = '__Host-listcub';
 export const SESSION_COOKIE_DEV = 'listcub_session';
 export const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60; // 30 days
-export const ADMIN_GRANT_TTL_SECONDS = 5 * 60; // 5 minutes
-export const LIST_GRANT_TTL_SECONDS = 15 * 60; // 15 minutes
-export const ACTION_GRANT_TTL_SECONDS = 60; // 60 seconds
 
 export function isHttpsRequest(c: AppContext): boolean {
   const url = new URL(c.req.url);
   if (url.protocol === 'https:') return true;
   const proto = c.req.header('x-forwarded-proto');
   return proto === 'https';
-}
-
-export function getSessionCookieName(c: AppContext): string {
-  return isHttpsRequest(c) ? SESSION_COOKIE_PROD : SESSION_COOKIE_DEV;
 }
 
 export function parseCookieHeader(cookieHeader: string | undefined): Record<string, string> {
@@ -92,14 +85,10 @@ export function apiError(
   return c.json(body, status as 400);
 }
 
-/**
- * Validate same-origin for all state-changing requests (TDD §2.2).
- */
 export function verifyRequestOrigin(c: AppContext): boolean {
   const origin = c.req.header('origin');
   const reqUrl = new URL(c.req.url);
   if (!origin) {
-    // Allow non-browser test clients only when Sec-Fetch-Site is absent AND no cross-site header
     const fetchSite = c.req.header('sec-fetch-site');
     if (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none') {
       return false;
@@ -116,23 +105,18 @@ export function verifyRequestOrigin(c: AppContext): boolean {
   return configured.includes(origin);
 }
 
-/**
- * Stateless HMAC-signed CSRF token bound to sessionHash (or 'pre-session') and issued timestamp.
- */
 export async function issueCsrfToken(
-  pepper: string,
+  accessPasscode: string,
   subject: string,
   nowSec: number,
 ): Promise<string> {
+  const key = await deriveInternalSigningKey(accessPasscode);
   const payload = `${nowSec}.${subject.slice(0, 16)}`;
-  const sig = await hmacSha256Hex(pepper, `listcub-csrf-v1|${subject}|${nowSec}`);
+  const sig = await hmacSha256Hex(key, `listcub-csrf-v1|${subject}|${nowSec}`);
   return `${payload}.${sig}`;
 }
 
-export async function verifyCsrfToken(
-  c: AppContext,
-  subject: string,
-): Promise<boolean> {
+export async function verifyCsrfToken(c: AppContext, subject: string): Promise<boolean> {
   const token = c.req.header('x-csrf-token');
   if (!token) return false;
   const parts = token.split('.');
@@ -141,11 +125,11 @@ export async function verifyCsrfToken(
   const sig = parts[2]!;
   if (!Number.isInteger(ts)) return false;
   const now = c.get('now');
-  // Valid for up to 24 hours
   if (now - ts > 86_400 || ts - now > 300) {
     return false;
   }
-  return verifyHmacSha256Hex(c.env.SERVER_PEPPER, `listcub-csrf-v1|${subject}|${ts}`, sig);
+  const key = await deriveInternalSigningKey(c.env.ACCESS_PASSCODE);
+  return verifyHmacSha256Hex(key, `listcub-csrf-v1|${subject}|${ts}`, sig);
 }
 
 export function getClientSourceKey(c: AppContext): string {

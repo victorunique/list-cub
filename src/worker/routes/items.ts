@@ -72,7 +72,7 @@ itemsRoutes.post('/lists/:id/items', async (c) => {
   if ('error' in auth) return auth.error;
 
   const listId = c.req.param('id');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const parsed = createItemInputSchema.safeParse(await c.req.json().catch(() => null));
@@ -126,9 +126,7 @@ itemsRoutes.post('/lists/:id/items', async (c) => {
     ).bind(listId, now, nextExpiresAt),
   ];
 
-  if (access.list.privacy === 'ordinary') {
-    stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
-  }
+  stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
 
   await c.env.DB.batch(stmts);
 
@@ -164,7 +162,7 @@ itemsRoutes.post('/lists/:id/items/batch', async (c) => {
   if ('error' in auth) return auth.error;
 
   const listId = c.req.param('id');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const parsed = batchCreateItemsSchema.safeParse(await c.req.json().catch(() => null));
@@ -227,9 +225,7 @@ itemsRoutes.post('/lists/:id/items/batch', async (c) => {
         'UPDATE lists SET revision = revision + 1, modified_at = ?2, expires_at = ?3 WHERE id = ?1',
       ).bind(listId, now, nextExpiresAt),
     );
-    if (access.list.privacy === 'ordinary') {
-      insertStmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
-    }
+    insertStmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
     await c.env.DB.batch(insertStmts);
   }
 
@@ -245,7 +241,7 @@ itemsRoutes.post('/lists/:id/items/photo', async (c) => {
   if ('error' in auth) return auth.error;
 
   const listId = c.req.param('id');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const formData = await c.req.formData().catch(() => null);
@@ -311,9 +307,7 @@ itemsRoutes.post('/lists/:id/items/photo', async (c) => {
     ).bind(listId, now, nextExpiresAt),
   ];
 
-  if (access.list.privacy === 'ordinary') {
-    stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
-  }
+  stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
 
   await c.env.DB.batch(stmts);
   return c.json(
@@ -349,7 +343,7 @@ itemsRoutes.patch('/lists/:id/items/:itemId', async (c) => {
 
   const listId = c.req.param('id');
   const itemId = c.req.param('itemId');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const parsed = updateItemSchema.safeParse(await c.req.json().catch(() => null));
@@ -481,9 +475,7 @@ itemsRoutes.patch('/lists/:id/items/:itemId', async (c) => {
     ).bind(listId, now, nextExpiresAt),
   ];
 
-  if (access.list.privacy === 'ordinary') {
-    stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
-  }
+  stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
 
   const res = await c.env.DB.batch(stmts);
   if ((res[0]?.meta.changes ?? 0) !== 1) {
@@ -520,7 +512,7 @@ itemsRoutes.delete('/lists/:id/items/:itemId', async (c) => {
 
   const listId = c.req.param('id');
   const itemId = c.req.param('itemId');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const now = c.get('now');
@@ -531,9 +523,7 @@ itemsRoutes.delete('/lists/:id/items/:itemId', async (c) => {
       'UPDATE lists SET revision = revision + 1, modified_at = ?2, expires_at = ?3 WHERE id = ?1',
     ).bind(listId, now, nextExpiresAt),
   ];
-  if (access.list.privacy === 'ordinary') {
-    stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
-  }
+  stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
   const res = await c.env.DB.batch(stmts);
   if ((res[0]?.meta.changes ?? 0) !== 1) {
     return apiError(c, 404, ErrorCode.RESOURCE_UNAVAILABLE);
@@ -551,7 +541,7 @@ itemsRoutes.put('/lists/:id/items/:itemId/progress', async (c) => {
 
   const listId = c.req.param('id');
   const itemId = c.req.param('itemId');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const parsed = updateProgressSchema.safeParse(await c.req.json().catch(() => null));
@@ -564,7 +554,7 @@ itemsRoutes.put('/lists/:id/items/:itemId/progress', async (c) => {
 
   const idempotencyKey = c.req.header('idempotency-key')?.trim();
   const fingerprint = idempotencyKey
-    ? await computeRequestFingerprint(c.env.SERVER_PEPPER, 'item_progress', `${listId}:${itemId}`, data)
+    ? await computeRequestFingerprint(c.env.ACCESS_PASSCODE, 'item_progress', `${listId}:${itemId}`, data)
     : null;
 
   if (idempotencyKey && fingerprint) {
@@ -672,9 +662,7 @@ itemsRoutes.put('/lists/:id/items/:itemId/progress', async (c) => {
     ).bind(listId, now, nextExpiresAt),
   );
 
-  if (access.list.privacy === 'ordinary') {
-    stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
-  }
+  stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
 
   try {
     const res = await c.env.DB.batch(stmts);
@@ -706,7 +694,7 @@ itemsRoutes.put('/lists/:id/order', async (c) => {
   if ('error' in auth) return auth.error;
 
   const listId = c.req.param('id');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const parsed = reorderItemsSchema.safeParse(await c.req.json().catch(() => null));
@@ -754,9 +742,7 @@ itemsRoutes.put('/lists/:id/order', async (c) => {
       'UPDATE lists SET revision = revision + 1, modified_at = ?2, expires_at = ?3 WHERE id = ?1 AND revision = ?4',
     ).bind(listId, now, nextExpiresAt, access.list.revision),
   );
-  if (access.list.privacy === 'ordinary') {
-    stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
-  }
+  stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
 
   await c.env.DB.batch(stmts);
   return c.json({ revision: access.list.revision + 1 });
@@ -772,7 +758,7 @@ itemsRoutes.get('/lists/:id/items/:itemId/photo', async (c) => {
 
   const listId = c.req.param('id');
   const itemId = c.req.param('itemId');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const row = await c.env.DB.prepare(
@@ -815,7 +801,7 @@ itemsRoutes.put('/lists/:id/items/:itemId/photo', async (c) => {
 
   const listId = c.req.param('id');
   const itemId = c.req.param('itemId');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const item = await c.env.DB.prepare(
@@ -854,9 +840,7 @@ itemsRoutes.put('/lists/:id/items/:itemId/photo', async (c) => {
       'UPDATE lists SET revision = revision + 1, modified_at = ?2, expires_at = ?3 WHERE id = ?1',
     ).bind(listId, now, nextExpiresAt),
   ];
-  if (access.list.privacy === 'ordinary') {
-    stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
-  }
+  stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
 
   await c.env.DB.batch(stmts);
   const photo = await c.env.DB.prepare('SELECT revision FROM photos WHERE item_id = ?1')
@@ -882,7 +866,7 @@ itemsRoutes.delete('/lists/:id/items/:itemId/photo', async (c) => {
 
   const listId = c.req.param('id');
   const itemId = c.req.param('itemId');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const item = await c.env.DB.prepare(
@@ -909,9 +893,7 @@ itemsRoutes.delete('/lists/:id/items/:itemId/photo', async (c) => {
       'UPDATE lists SET revision = revision + 1, modified_at = ?2, expires_at = ?3 WHERE id = ?1',
     ).bind(listId, now, nextExpiresAt),
   ];
-  if (access.list.privacy === 'ordinary') {
-    stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
-  }
+  stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
 
   await c.env.DB.batch(stmts);
   return c.body(null, 204);

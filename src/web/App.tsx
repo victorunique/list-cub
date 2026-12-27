@@ -16,14 +16,13 @@ import {
   SlidersHorizontal,
   Square,
 } from 'lucide-react';
-import {
-  PBKDF2_SCHEME_VERSION,
-  type BootstrapResponse,
-  type FinishPreviewDto,
-  type ItemDto,
-  type ListDirectoryEntry,
-  type ListSnapshotDto,
-  type SyncResponseDto,
+import type {
+  BootstrapResponse,
+  FinishPreviewDto,
+  ItemDto,
+  ListDirectoryEntry,
+  ListSnapshotDto,
+  SyncResponseDto,
 } from '@contracts/index';
 import {
   computeListProgress,
@@ -49,13 +48,11 @@ import {
   FinishShoppingModal,
   ListSettingsModal,
   NewListModal,
-  PrivateUnlockModal,
   QuantityEditorModal,
 } from './components/ShoppingModals.js';
-import { SetupWizard } from './components/SetupWizard.js';
 import { UnlockScreen } from './components/UnlockScreen.js';
 import { api, ApiClientError } from './lib/api.js';
-import { derivePasswordKey, generateId, generateSalt } from './lib/crypto.js';
+import { generateId } from './lib/crypto.js';
 import {
   WakeLockController,
   isWebSpeechSupported,
@@ -89,9 +86,8 @@ interface UndoState {
 }
 
 export function App() {
-  const [phase, setPhase] = useState<'loading' | 'setup' | 'locked' | 'ready'>('loading');
+  const [phase, setPhase] = useState<'loading' | 'locked' | 'ready'>('loading');
   const [unlockMessage, setUnlockMessage] = useState('');
-  const [pbkdf2Iterations, setPbkdf2Iterations] = useState(600_000);
   const [cachePartition, setCachePartition] = useState<string>('');
   const [defaultRetentionDays, setDefaultRetentionDays] = useState<number | null>(14);
 
@@ -103,8 +99,6 @@ export function App() {
   const [activeList, setActiveList] = useState<ListSnapshotDto | null>(null);
   const [listUnavailableMsg, setListUnavailableMsg] = useState('');
 
-  // Private list memory-only grant (NEVER persisted)
-  const listGrantRef = useRef<{ listId: string; grant: string } | null>(null);
   const requestEpochRef = useRef(0);
   const syncEtagRef = useRef<string | null>(null);
   const syncInFlightRef = useRef(false);
@@ -114,7 +108,7 @@ export function App() {
   const [queuedOps, setQueuedOps] = useState<QueuedProgressOp[]>([]);
   const [activeConflict, setActiveConflict] = useState<QueuedProgressOp | null>(null);
 
-  // Photo object URLs (revoked on list switch / lock / unmount)
+  // Photo object URLs
   const [photoUrls, setPhotoUrls] = useState<Record<string, string>>({});
   const photoUrlsRef = useRef<Record<string, string>>({});
   const [lightboxPhoto, setLightboxPhoto] = useState<{ url: string; name: string } | null>(null);
@@ -138,7 +132,6 @@ export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [newListOpen, setNewListOpen] = useState(false);
   const [listSettingsOpen, setListSettingsOpen] = useState(false);
-  const [privateUnlockTargetId, setPrivateUnlockTargetId] = useState<string | null>(null);
   const [qtyEditItem, setQtyEditItem] = useState<ItemDto | null>(null);
   const [editItem, setEditItem] = useState<ItemDto | null>(null);
   const [batchModal, setBatchModal] = useState<{ open: boolean; raw: string; drafts: ParsedDraftItem[] }>({
@@ -170,31 +163,6 @@ export function App() {
     setLightboxPhoto(null);
   }, []);
 
-  /**
-   * Immediately clear private list data from memory and revoke server grant (FR-PRIV-02 #3).
-   */
-  const lockActivePrivateList = useCallback(
-    (notifyServer = true) => {
-      const currentGrant = listGrantRef.current;
-      listGrantRef.current = null;
-      requestEpochRef.current += 1;
-      revokeAllPhotos();
-      setActiveList((prev) => (prev?.privacy === 'private' ? null : prev));
-      setQtyEditItem(null);
-      setEditItem(null);
-      setFinishModalOpen(false);
-      if (notifyServer && currentGrant && navigator.onLine) {
-        api
-          .request(`/api/v1/lists/${currentGrant.listId}/lock`, {
-            method: 'POST',
-            listGrant: currentGrant.grant,
-          })
-          .catch(() => undefined);
-      }
-    },
-    [revokeAllPhotos],
-  );
-
   // Register Service Worker safely
   useEffect(() => {
     if ('serviceWorker' in navigator) {
@@ -220,10 +188,6 @@ export function App() {
   useEffect(() => {
     if (!activeList || !online) return;
     const epoch = requestEpochRef.current;
-    const grant =
-      activeList.privacy === 'private' && listGrantRef.current?.listId === activeList.id
-        ? listGrantRef.current.grant
-        : undefined;
 
     for (const item of activeList.items) {
       if (!item.hasPhoto) continue;
@@ -231,9 +195,7 @@ export function App() {
       if (photoUrlsRef.current[cacheKey]) continue;
 
       api
-        .request<Blob>(`/api/v1/lists/${activeList.id}/items/${item.id}/photo`, {
-          listGrant: grant,
-        })
+        .request<Blob>(`/api/v1/lists/${activeList.id}/items/${item.id}/photo`)
         .then(({ data }) => {
           if (requestEpochRef.current !== epoch) return;
           const url = URL.createObjectURL(data);
@@ -244,55 +206,33 @@ export function App() {
     }
   }, [activeList, online]);
 
-  const fetchDirectory = useCallback(
-    async (partition: string): Promise<ListDirectoryEntry[]> => {
-      const { data } = await api.request<{
-        publicRev: number;
-        serverTime: number;
-        lists: ListDirectoryEntry[];
-      }>('/api/v1/lists');
-      setDirectory(data.lists);
-      if (partition) {
-        await saveOrdinaryDirectory(partition, data.lists).catch(() => undefined);
-      }
-      return data.lists;
-    },
-    [],
-  );
+  const fetchDirectory = useCallback(async (partition: string): Promise<ListDirectoryEntry[]> => {
+    const { data } = await api.request<{
+      publicRev: number;
+      serverTime: number;
+      lists: ListDirectoryEntry[];
+    }>('/api/v1/lists');
+    setDirectory(data.lists);
+    if (partition) {
+      await saveOrdinaryDirectory(partition, data.lists).catch(() => undefined);
+    }
+    return data.lists;
+  }, []);
 
   const openList = useCallback(
-    async (
-      listId: string,
-      options: { partition?: string; listGrant?: string; skipCache?: boolean } = {},
-    ) => {
+    async (listId: string, options: { partition?: string } = {}) => {
       const part = options.partition ?? cachePartition;
-      const entry = directory.find((d) => d.id === listId);
-
-      // Switching away from an unlocked private list locks it immediately
-      if (listGrantRef.current && listGrantRef.current.listId !== listId) {
-        lockActivePrivateList(true);
-      }
-
-      if (entry?.privacy === 'private' && !options.listGrant) {
-        setPrivateUnlockTargetId(listId);
-        return;
-      }
 
       setActiveListId(listId);
       setListUnavailableMsg('');
       setUndo(null);
-      if (part && (!entry || entry.privacy === 'ordinary')) {
+      if (part) {
         setMetaValue(`lastList:${part}`, listId).catch(() => undefined);
       }
 
       const epoch = ++requestEpochRef.current;
 
       if (!navigator.onLine) {
-        if (entry?.privacy === 'private') {
-          setActiveList(null);
-          setListUnavailableMsg('Connect to open a private list.');
-          return;
-        }
         if (part) {
           const cached = await loadOrdinaryListSnapshot(part, listId).catch(() => null);
           const nowSec = Math.floor(Date.now() / 1000);
@@ -307,39 +247,28 @@ export function App() {
       }
 
       try {
-        const grant =
-          options.listGrant ??
-          (listGrantRef.current?.listId === listId ? listGrantRef.current.grant : undefined);
-        const { data } = await api.request<ListSnapshotDto>(`/api/v1/lists/${listId}`, {
-          listGrant: grant,
-        });
+        const { data } = await api.request<ListSnapshotDto>(`/api/v1/lists/${listId}`);
         if (requestEpochRef.current !== epoch) return;
         setActiveList(data);
-        if (data.privacy === 'ordinary' && part) {
+        if (part) {
           await saveOrdinaryListSnapshot(part, data).catch(() => undefined);
         }
       } catch (err) {
         if (requestEpochRef.current !== epoch) return;
         if (err instanceof ApiClientError && err.status === 401) {
           await clearAllOfflineData().catch(() => undefined);
-          lockActivePrivateList(false);
+          revokeAllPhotos();
           setPhase('locked');
           setUnlockMessage('Your session ended. Please unlock ListCub again.');
           return;
         }
         if (err instanceof ApiClientError && (err.status === 403 || err.status === 404)) {
-          if (entry?.privacy === 'private') {
-            setPrivateUnlockTargetId(listId);
-            setActiveList(null);
-          } else {
-            if (part) await deleteOrdinaryListSnapshot(part, listId).catch(() => undefined);
-            setActiveList(null);
-            setListUnavailableMsg('This list is no longer available.');
-          }
+          if (part) await deleteOrdinaryListSnapshot(part, listId).catch(() => undefined);
+          setActiveList(null);
+          setListUnavailableMsg('This list is no longer available.');
           return;
         }
-        // Network failure fallback to cached ordinary list
-        if (part && (!entry || entry.privacy === 'ordinary')) {
+        if (part) {
           const cached = await loadOrdinaryListSnapshot(part, listId).catch(() => null);
           if (cached) {
             setActiveList(cached);
@@ -349,102 +278,105 @@ export function App() {
         setListUnavailableMsg('Couldn’t load this list.');
       }
     },
-    [cachePartition, directory, lockActivePrivateList],
+    [cachePartition, revokeAllPhotos],
   );
 
-  // Replay queued offline progress ops upon reconnect (TDD §6.3)
-  const replayOfflineQueue = useCallback(
-    async (partition: string) => {
-      if (!partition || !navigator.onLine) return;
-      const ops = await loadQueuedOps(partition).catch(() => []);
-      setQueuedOps(ops);
-      if (ops.length === 0) return;
+  // Replay queued offline progress ops upon reconnect
+  const replayOfflineQueue = useCallback(async (partition: string) => {
+    if (!partition || !navigator.onLine) return;
+    const ops = await loadQueuedOps(partition).catch(() => []);
+    setQueuedOps(ops);
+    if (ops.length === 0) return;
 
-      for (const op of ops) {
-        if (op.state === 'conflict') continue;
-        try {
-          const { data: srvList } = await api.request<ListSnapshotDto>(`/api/v1/lists/${op.listId}`);
-          const srvItem = srvList.items.find((i) => i.id === op.itemId) ?? null;
-          const srvParsed = srvItem
-            ? {
-                id: srvItem.id,
-                revision: srvItem.revision,
-                target: srvItem.quantity !== null ? (parseQuantityToMilli(srvItem.quantity).ok ? (parseQuantityToMilli(srvItem.quantity) as { ok: true; value: number }).value : null) : null,
-                bought: srvItem.bought !== null ? (parseQuantityToMilli(srvItem.bought, { allowZero: true }).ok ? (parseQuantityToMilli(srvItem.bought, { allowZero: true }) as { ok: true; value: number }).value : 0) : 0,
-                checked: srvItem.checked,
-                unavailable: srvItem.unavailable,
-              }
-            : null;
+    for (const op of ops) {
+      if (op.state === 'conflict') continue;
+      try {
+        const { data: srvList } = await api.request<ListSnapshotDto>(`/api/v1/lists/${op.listId}`);
+        const srvItem = srvList.items.find((i) => i.id === op.itemId) ?? null;
+        const srvParsed = srvItem
+          ? {
+              id: srvItem.id,
+              revision: srvItem.revision,
+              target:
+                srvItem.quantity !== null && parseQuantityToMilli(srvItem.quantity).ok
+                  ? (parseQuantityToMilli(srvItem.quantity) as { ok: true; value: number }).value
+                  : null,
+              bought:
+                srvItem.bought !== null &&
+                parseQuantityToMilli(srvItem.bought, { allowZero: true }).ok
+                  ? (
+                      parseQuantityToMilli(srvItem.bought, { allowZero: true }) as {
+                        ok: true;
+                        value: number;
+                      }
+                    ).value
+                  : 0,
+              checked: srvItem.checked,
+              unavailable: srvItem.unavailable,
+            }
+          : null;
 
-          const decision = evaluateOfflineOp(op, srvList.round, srvParsed);
-          if (decision.action === 'discard_missing' || decision.action === 'already_synced') {
-            await removeQueuedOp(op.opId);
-          } else if (decision.action === 'submit') {
-            await updateQueuedOp({ ...op, state: 'sending' });
-            await api.request(`/api/v1/lists/${op.listId}/items/${op.itemId}/progress`, {
-              method: 'PUT',
-              idempotencyKey: op.opId,
-              body: {
-                baseItemRevision: op.baseItemRevision,
-                round: op.round,
-                ...(op.desiredBought !== null
-                  ? { bought: formatMilli(op.desiredBought) }
-                  : { checked: !!op.desiredChecked }),
-                offlineReplay: true,
-              },
-            });
-            await removeQueuedOp(op.opId);
-          } else if (
-            decision.action === 'conflict_progress' ||
-            decision.action === 'conflict_round_or_target'
-          ) {
-            await updateQueuedOp({
-              ...op,
-              state: 'conflict',
-              conflictKind:
-                decision.action === 'conflict_progress' ? 'progress' : 'round_or_target',
-              conflictServerItem: decision.serverItem,
-            });
-          }
-        } catch (err) {
-          if (err instanceof ApiClientError && err.status === 401) {
-            await clearAllOfflineData().catch(() => undefined);
-            setQueuedOps([]);
-            setPhase('locked');
-            setUnlockMessage('Your session ended. Please unlock ListCub again.');
-            return;
-          }
-          if (err instanceof ApiClientError && (err.status === 403 || err.status === 404)) {
-            await removeQueuedOp(op.opId);
-            await deleteOrdinaryListSnapshot(partition, op.listId).catch(() => undefined);
-          } else {
-            await updateQueuedOp({ ...op, state: 'failed' });
-          }
+        const decision = evaluateOfflineOp(op, srvList.round, srvParsed);
+        if (decision.action === 'discard_missing' || decision.action === 'already_synced') {
+          await removeQueuedOp(op.opId);
+        } else if (decision.action === 'submit') {
+          await updateQueuedOp({ ...op, state: 'sending' });
+          await api.request(`/api/v1/lists/${op.listId}/items/${op.itemId}/progress`, {
+            method: 'PUT',
+            idempotencyKey: op.opId,
+            body: {
+              baseItemRevision: op.baseItemRevision,
+              round: op.round,
+              ...(op.desiredBought !== null
+                ? { bought: formatMilli(op.desiredBought) }
+                : { checked: !!op.desiredChecked }),
+              offlineReplay: true,
+            },
+          });
+          await removeQueuedOp(op.opId);
+        } else if (
+          decision.action === 'conflict_progress' ||
+          decision.action === 'conflict_round_or_target'
+        ) {
+          await updateQueuedOp({
+            ...op,
+            state: 'conflict',
+            conflictKind: decision.action === 'conflict_progress' ? 'progress' : 'round_or_target',
+            conflictServerItem: decision.serverItem,
+          });
+        }
+      } catch (err) {
+        if (err instanceof ApiClientError && err.status === 401) {
+          await clearAllOfflineData().catch(() => undefined);
+          setQueuedOps([]);
+          setPhase('locked');
+          setUnlockMessage('Your session ended. Please unlock ListCub again.');
+          return;
+        }
+        if (err instanceof ApiClientError && (err.status === 403 || err.status === 404)) {
+          await removeQueuedOp(op.opId);
+          await deleteOrdinaryListSnapshot(partition, op.listId).catch(() => undefined);
+        } else {
+          await updateQueuedOp({ ...op, state: 'failed' });
         }
       }
+    }
 
-      const remaining = await loadQueuedOps(partition).catch(() => []);
-      setQueuedOps(remaining);
-      const firstConflict = remaining.find((o) => o.state === 'conflict') ?? null;
-      if (firstConflict) setActiveConflict(firstConflict);
-    },
-    [],
-  );
+    const remaining = await loadQueuedOps(partition).catch(() => []);
+    setQueuedOps(remaining);
+    const firstConflict = remaining.find((o) => o.state === 'conflict') ?? null;
+    if (firstConflict) setActiveConflict(firstConflict);
+  }, []);
 
   // Bootstrap application
   const bootstrap = useCallback(async () => {
     try {
       const { data } = await api.request<BootstrapResponse>('/api/v1/bootstrap');
       api.setCsrfToken(data.csrfToken);
-      setPbkdf2Iterations(data.pbkdf2Iterations);
       if (data.defaultRetentionDays !== undefined) {
         setDefaultRetentionDays(data.defaultRetentionDays);
       }
 
-      if (!data.initialised) {
-        setPhase('setup');
-        return;
-      }
       if (!data.authenticated || !data.cachePartition) {
         setPhase('locked');
         return;
@@ -457,20 +389,12 @@ export function App() {
       await replayOfflineQueue(data.cachePartition);
       const lists = await fetchDirectory(data.cachePartition);
       const lastId = await getMetaValue<string>(`lastList:${data.cachePartition}`).catch(() => null);
-      const candidate =
-        (lastId && lists.find((l) => l.id === lastId)) ||
-        lists.find((l) => l.privacy === 'ordinary') ||
-        null;
+      const candidate = (lastId && lists.find((l) => l.id === lastId)) || lists[0] || null;
 
       if (candidate) {
-        if (candidate.privacy === 'private') {
-          setPrivateUnlockTargetId(candidate.id);
-        } else {
-          await openList(candidate.id, { partition: data.cachePartition });
-        }
+        await openList(candidate.id, { partition: data.cachePartition });
       }
     } catch (err) {
-      // Offline startup fallback for ordinary lists
       if (!navigator.onLine) {
         const part = await getMetaValue<string>('activePartition').catch(() => null);
         const lockedFlag = await getMetaValue<boolean>('lockedFlag').catch(() => false);
@@ -483,9 +407,7 @@ export function App() {
             setQueuedOps(ops);
             setPhase('ready');
             const lastId = await getMetaValue<string>(`lastList:${part}`).catch(() => null);
-            const target =
-              (lastId && cachedDir.find((l) => l.id === lastId && l.privacy === 'ordinary')) ||
-              cachedDir.find((l) => l.privacy === 'ordinary');
+            const target = (lastId && cachedDir.find((l) => l.id === lastId)) || cachedDir[0];
             if (target) {
               const snap = await loadOrdinaryListSnapshot(part, target.id).catch(() => null);
               const nowSec = Math.floor(Date.now() / 1000);
@@ -504,12 +426,11 @@ export function App() {
         return;
       }
 
-      // Online error (e.g. Worker secrets or D1 binding not yet configured)
       setPhase('locked');
       setUnlockMessage(
         err instanceof ApiClientError
           ? err.message
-          : 'Could not reach the ListCub server. Check your Worker Secrets (SERVER_PEPPER) and D1 binding.',
+          : 'Could not reach the ListCub server. Check your Worker Secret (ACCESS_PASSCODE) and D1 binding.',
       );
     }
   }, [fetchDirectory, openList, replayOfflineQueue]);
@@ -518,7 +439,7 @@ export function App() {
     bootstrap();
   }, []);
 
-  // Lightweight sync check (30s foreground polling, focus, online)
+  // Lightweight 30s foreground sync check
   const runSyncCheck = useCallback(async () => {
     if (phase !== 'ready' || !navigator.onLine || document.visibilityState !== 'visible') return;
     if (syncInFlightRef.current) return;
@@ -528,14 +449,8 @@ export function App() {
         await replayOfflineQueue(cachePartition);
       }
       const query = activeListId ? `?listId=${encodeURIComponent(activeListId)}` : '';
-      const grant =
-        activeList?.privacy === 'private' && listGrantRef.current?.listId === activeList.id
-          ? listGrantRef.current.grant
-          : undefined;
-
       const { status, etag } = await api.request<SyncResponseDto>(`/api/v1/sync${query}`, {
         etag: syncEtagRef.current ?? undefined,
-        listGrant: grant,
       });
       syncBackoffIdxRef.current = 0;
       setSyncErrorBanner('');
@@ -543,14 +458,14 @@ export function App() {
       if (status !== 304) {
         if (etag) syncEtagRef.current = etag;
         await fetchDirectory(cachePartition);
-        if (activeListId && (activeList?.privacy !== 'private' || grant)) {
-          await openList(activeListId, { partition: cachePartition, listGrant: grant });
+        if (activeListId) {
+          await openList(activeListId, { partition: cachePartition });
         }
       }
     } catch (err) {
       if (err instanceof ApiClientError && err.status === 401) {
         await clearAllOfflineData().catch(() => undefined);
-        lockActivePrivateList(false);
+        revokeAllPhotos();
         setPhase('locked');
         setUnlockMessage('Your session ended. Please unlock ListCub again.');
         return;
@@ -560,9 +475,8 @@ export function App() {
     } finally {
       syncInFlightRef.current = false;
     }
-  }, [activeList?.id, activeList?.privacy, activeListId, cachePartition, fetchDirectory, lockActivePrivateList, openList, phase, replayOfflineQueue]);
+  }, [activeListId, cachePartition, fetchDirectory, openList, phase, replayOfflineQueue, revokeAllPhotos]);
 
-  // 30-second foreground polling with exponential backoff (30, 60, 120, 300s)
   useEffect(() => {
     if (phase !== 'ready') return;
     const intervals = [30_000, 60_000, 120_000, 300_000];
@@ -580,7 +494,7 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [phase, runSyncCheck]);
 
-  // Network, visibilitychange, pagehide, bfcache pageshow lifecycle
+  // Network & visibility lifecycle
   useEffect(() => {
     const onOnline = () => {
       setOnline(true);
@@ -588,17 +502,9 @@ export function App() {
     };
     const onOffline = () => {
       setOnline(false);
-      // Private lists must lock immediately on disconnect (FR-PRIV-02 #3)
-      if (listGrantRef.current || activeList?.privacy === 'private') {
-        lockActivePrivateList(false);
-        setListUnavailableMsg('Connect to open a private list.');
-      }
     };
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
-        if (listGrantRef.current || activeList?.privacy === 'private') {
-          lockActivePrivateList(true);
-        }
         wakeLockRef.current.release();
       } else {
         if (wakeLockEnabled) wakeLockRef.current.acquire();
@@ -606,14 +512,10 @@ export function App() {
       }
     };
     const onPageHide = () => {
-      if (listGrantRef.current || activeList?.privacy === 'private') {
-        lockActivePrivateList(true);
-      }
       wakeLockRef.current.release();
     };
     const onPageShow = (e: PageTransitionEvent) => {
       if (e.persisted) {
-        lockActivePrivateList(false);
         runSyncCheck();
       }
     };
@@ -631,15 +533,7 @@ export function App() {
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('pageshow', onPageShow);
     };
-  }, [activeList?.privacy, lockActivePrivateList, runSyncCheck, wakeLockEnabled]);
-
-  // Helper to get active list grant if private
-  const currentGrant = useCallback((): string | undefined => {
-    if (activeList?.privacy === 'private' && listGrantRef.current?.listId === activeList.id) {
-      return listGrantRef.current.grant;
-    }
-    return undefined;
-  }, [activeList]);
+  }, [runSyncCheck, wakeLockEnabled]);
 
   const showUndoToast = useCallback((state: UndoState) => {
     setUndo(state);
@@ -647,7 +541,7 @@ export function App() {
     undoTimerRef.current = window.setTimeout(() => setUndo(null), 6000);
   }, []);
 
-  // Toggle item tick or update progress (works online & offline for ordinary lists!)
+  // Update item progress (online & offline)
   const updateItemProgress = useCallback(
     async (
       item: ItemDto,
@@ -663,36 +557,32 @@ export function App() {
 
       const nextBought = item.quantity !== null ? (next.bought ?? item.bought ?? '0') : null;
       const nextChecked = item.quantity === null ? (next.checked ?? item.checked) : false;
-      const purchasedNow =
-        item.quantity === null ? nextChecked : nextBought === item.quantity;
+      const purchasedNow = item.quantity === null ? nextChecked : nextBought === item.quantity;
       const nextUnavailable = purchasedNow ? false : (next.unavailable ?? item.unavailable);
 
-      // Optimistic local state
       const updatedItems = activeList.items.map((i) =>
         i.id === item.id
-          ? {
-              ...i,
-              bought: nextBought,
-              checked: nextChecked,
-              unavailable: nextUnavailable,
-            }
+          ? { ...i, bought: nextBought, checked: nextChecked, unavailable: nextUnavailable }
           : i,
       );
       const optimisticSnapshot: ListSnapshotDto = { ...activeList, items: updatedItems };
       setActiveList(optimisticSnapshot);
 
-      // Offline path (ordinary lists only)
       if (!navigator.onLine) {
-        if (activeList.privacy === 'private') {
-          lockActivePrivateList(false);
-          return;
-        }
         const targetMilli =
-          item.quantity !== null ? (parseQuantityToMilli(item.quantity) as { ok: true; value: number }).value : null;
+          item.quantity !== null
+            ? (parseQuantityToMilli(item.quantity) as { ok: true; value: number }).value
+            : null;
         const baseBoughtMilli =
-          item.bought !== null ? (parseQuantityToMilli(item.bought, { allowZero: true }) as { ok: true; value: number }).value : 0;
+          item.bought !== null
+            ? (parseQuantityToMilli(item.bought, { allowZero: true }) as { ok: true; value: number })
+                .value
+            : 0;
         const desiredBoughtMilli =
-          nextBought !== null ? (parseQuantityToMilli(nextBought, { allowZero: true }) as { ok: true; value: number }).value : null;
+          nextBought !== null
+            ? (parseQuantityToMilli(nextBought, { allowZero: true }) as { ok: true; value: number })
+                .value
+            : null;
 
         const op: QueuedProgressOp = {
           opId: generateId('op'),
@@ -725,13 +615,11 @@ export function App() {
         return;
       }
 
-      // Online path
       try {
         const { data } = await api.request<{ item: ItemDto }>(
           `/api/v1/lists/${listId}/items/${item.id}/progress`,
           {
             method: 'PUT',
-            listGrant: currentGrant(),
             idempotencyKey: generateId('prg'),
             body: {
               baseItemRevision: item.revision,
@@ -747,7 +635,7 @@ export function App() {
           items: activeList.items.map((i) => (i.id === item.id ? data.item : i)),
         };
         setActiveList(committedSnapshot);
-        if (committedSnapshot.privacy === 'ordinary' && cachePartition) {
+        if (cachePartition) {
           await saveOrdinaryListSnapshot(cachePartition, committedSnapshot).catch(() => undefined);
         }
         fetchDirectory(cachePartition).catch(() => undefined);
@@ -762,12 +650,11 @@ export function App() {
           });
         }
       } catch (err) {
-        // Refresh from server on conflict
-        await openList(listId, { listGrant: currentGrant() });
+        await openList(listId);
         throw err;
       }
     },
-    [activeList, cachePartition, currentGrant, fetchDirectory, lockActivePrivateList, openList, showUndoToast],
+    [activeList, cachePartition, fetchDirectory, openList, showUndoToast],
   );
 
   // Quick add submission
@@ -801,7 +688,6 @@ export function App() {
     try {
       await api.request(`/api/v1/lists/${activeList.id}/items`, {
         method: 'POST',
-        listGrant: currentGrant(),
         body: {
           id: generateId('itm'),
           name: parsed.name,
@@ -809,14 +695,14 @@ export function App() {
           unit: parsed.unit,
         },
       });
-      await openList(activeList.id, { listGrant: currentGrant() });
+      await openList(activeList.id);
       await fetchDirectory(cachePartition);
     } catch {
-      setQuickInput(raw); // Preserve input on failure (FR-ITEM-01)
+      setQuickInput(raw);
     }
-  }, [activeList, cachePartition, currentGrant, fetchDirectory, online, openList, quickInput]);
+  }, [activeList, cachePartition, fetchDirectory, online, openList, quickInput]);
 
-  // Reorder items (drag-and-drop or Move up/down)
+  // Reorder items
   const handleReorder = useCallback(
     async (newOrderIds: string[]) => {
       if (!activeList || !online) return;
@@ -826,15 +712,14 @@ export function App() {
       try {
         await api.request(`/api/v1/lists/${activeList.id}/order`, {
           method: 'PUT',
-          listGrant: currentGrant(),
           body: { expectedRevision: activeList.revision, itemIds: newOrderIds },
         });
-        await openList(activeList.id, { listGrant: currentGrant() });
+        await openList(activeList.id);
       } catch {
-        await openList(activeList.id, { listGrant: currentGrant() });
+        await openList(activeList.id);
       }
     },
-    [activeList, currentGrant, online, openList],
+    [activeList, online, openList],
   );
 
   // Open Finish Shopping preview
@@ -847,15 +732,13 @@ export function App() {
     try {
       const { data } = await api.request<FinishPreviewDto>(
         `/api/v1/lists/${activeList.id}/finish-preview`,
-        { listGrant: currentGrant() },
       );
       setFinishPreview(data);
     } catch (err) {
       setFinishError(err instanceof Error ? err.message : 'Couldn’t load preview.');
     }
-  }, [activeList, currentGrant, online, queuedOps.length]);
+  }, [activeList, online, queuedOps.length]);
 
-  // Derived lists & progress
   const { pendingItems, purchasedItems, progress } = useMemo(() => {
     if (!activeList) {
       return {
@@ -900,7 +783,6 @@ export function App() {
     return map;
   }, [activeList]);
 
-  // Render loading / setup / locked screens
   if (phase === 'loading') {
     return (
       <div className="lockpage">
@@ -914,22 +796,9 @@ export function App() {
     );
   }
 
-  if (phase === 'setup') {
-    return (
-      <SetupWizard
-        pbkdf2Iterations={pbkdf2Iterations}
-        onComplete={() => {
-          setUnlockMessage('Setup complete! Enter your new family passcode to begin.');
-          setPhase('locked');
-        }}
-      />
-    );
-  }
-
   if (phase === 'locked') {
     return (
       <UnlockScreen
-        pbkdf2Iterations={pbkdf2Iterations}
         message={unlockMessage}
         onUnlocked={async (sess) => {
           api.setCsrfToken(sess.csrfToken);
@@ -942,16 +811,9 @@ export function App() {
           await replayOfflineQueue(sess.cachePartition);
           const lists = await fetchDirectory(sess.cachePartition);
           const lastId = await getMetaValue<string>(`lastList:${sess.cachePartition}`).catch(() => null);
-          const candidate =
-            (lastId && lists.find((l) => l.id === lastId)) ||
-            lists.find((l) => l.privacy === 'ordinary') ||
-            null;
+          const candidate = (lastId && lists.find((l) => l.id === lastId)) || lists[0] || null;
           if (candidate) {
-            if (candidate.privacy === 'private') {
-              setPrivateUnlockTargetId(candidate.id);
-            } else {
-              await openList(candidate.id, { partition: sess.cachePartition });
-            }
+            await openList(candidate.id, { partition: sess.cachePartition });
           }
         }}
       />
@@ -978,18 +840,9 @@ export function App() {
               openList(entry.id);
             }}
           >
-            {entry.privacy === 'private' ? (
-              <>
-                <Lock size={19} aria-hidden="true" />
-                <span>Private list</span>
-              </>
-            ) : (
-              <>
-                <ShoppingBasket size={19} aria-hidden="true" />
-                <span>{entry.name}</span>
-                <span className="count">{entry.remainingCount}</span>
-              </>
-            )}
+            <ShoppingBasket size={19} aria-hidden="true" />
+            <span>{entry.name}</span>
+            <span className="count">{entry.remainingCount}</span>
           </button>
         );
       })}
@@ -1055,7 +908,6 @@ export function App() {
         onDragEnd={() => setDragItemId(null)}
         data-testid={`item-row-${item.id}`}
       >
-        {/* 1. Completion circle (left) */}
         <button
           type="button"
           className={`tick-btn${status === 'partial' ? ' partial' : status === 'purchased' ? ' done' : ''}`}
@@ -1085,7 +937,6 @@ export function App() {
           </span>
         </button>
 
-        {/* 2. Name & note (middle -> Edit item) */}
         <button
           type="button"
           className="item-name-btn"
@@ -1098,7 +949,6 @@ export function App() {
           {item.unavailable && <span className="unavail-badge">Unavailable</span>}
         </button>
 
-        {/* 3. Optional photo thumbnail */}
         {item.hasPhoto && (
           <button
             type="button"
@@ -1110,15 +960,10 @@ export function App() {
               }
             }}
           >
-            {photoUrl ? (
-              <img src={photoUrl} alt={item.name} />
-            ) : (
-              <Camera size={18} aria-hidden="true" />
-            )}
+            {photoUrl ? <img src={photoUrl} alt={item.name} /> : <Camera size={18} aria-hidden="true" />}
           </button>
         )}
 
-        {/* 4. Optional quantity pill (right -> QuantityEditor) */}
         {item.quantity !== null && (
           <button
             type="button"
@@ -1148,7 +993,6 @@ export function App() {
 
   return (
     <div className="shell">
-      {/* Header */}
       <header className="app-header">
         <div className="row" style={{ gap: 6 }}>
           <button
@@ -1201,7 +1045,7 @@ export function App() {
             aria-label="Lock app"
             data-testid="header-lock-btn"
             onClick={async () => {
-              lockActivePrivateList(true);
+              revokeAllPhotos();
               wakeLockRef.current.release();
               await setMetaValue('lockedFlag', true).catch(() => undefined);
               if (online) {
@@ -1226,14 +1070,11 @@ export function App() {
       </header>
 
       <div className="layout">
-        {/* Desktop Sidebar */}
         <aside className="sidebar" aria-label="My lists">
           {renderListNavItems()}
         </aside>
 
-        {/* Main Column */}
         <main className="main-col">
-          {/* Status banners */}
           {!online && (
             <div className="banner warn-box" role="status" data-testid="offline-banner">
               <span>Offline · Changes will sync when you’re back online.</span>
@@ -1264,7 +1105,6 @@ export function App() {
             </div>
           )}
 
-          {/* Active list or empty / unavailable states */}
           {!activeList ? (
             <div className="empty-state">
               <img src="/cub.png" alt="" />
@@ -1276,7 +1116,7 @@ export function App() {
               ) : directory.length === 0 ? (
                 <>
                   <h2>Create your first list</h2>
-                  <p>Keep groceries, errands, or private gift ideas synced across your family.</p>
+                  <p>Keep groceries and errands synced across your family.</p>
                   <button
                     type="button"
                     className="btn primary"
@@ -1303,7 +1143,6 @@ export function App() {
             </div>
           ) : (
             <>
-              {/* Hero Progress Card */}
               <section className="hero" aria-label="List progress">
                 <button
                   type="button"
@@ -1332,7 +1171,6 @@ export function App() {
                 <img className="cub" src="/cub.png" alt="" />
               </section>
 
-              {/* Quick Add Composer */}
               <div className="composer-wrap">
                 {voiceBanner && (
                   <div className="warn-box" style={{ marginBottom: 8 }}>
@@ -1384,11 +1222,10 @@ export function App() {
                         fd.append('photo', compressed.blob, 'photo.webp');
                         await api.request(`/api/v1/lists/${activeList.id}/items/photo`, {
                           method: 'POST',
-                          listGrant: currentGrant(),
                           rawBody: fd,
                         });
                         setQuickInput('');
-                        await openList(activeList.id, { listGrant: currentGrant() });
+                        await openList(activeList.id);
                         await fetchDirectory(cachePartition);
                       } catch (err) {
                         setVoiceBanner(err instanceof Error ? err.message : 'Photo upload failed.');
@@ -1436,7 +1273,6 @@ export function App() {
                 </div>
               </div>
 
-              {/* To Buy Section */}
               <div className="spread section-head">
                 <div className="row" style={{ gap: 4 }}>
                   <h2>To buy</h2>
@@ -1469,7 +1305,6 @@ export function App() {
                 </div>
               )}
 
-              {/* Collapsible Purchased Section */}
               {purchasedItems.length > 0 && (
                 <section aria-label="Purchased items">
                   <button
@@ -1495,7 +1330,6 @@ export function App() {
         </main>
       </div>
 
-      {/* Undo Toast */}
       {undo && (
         <div
           className="notice-wrap"
@@ -1528,7 +1362,6 @@ export function App() {
         </div>
       )}
 
-      {/* Mobile Lists Bottom Sheet */}
       <Modal
         open={mobileNavOpen}
         title="My lists"
@@ -1538,7 +1371,6 @@ export function App() {
         {renderListNavItems(() => setMobileNavOpen(false), true)}
       </Modal>
 
-      {/* Lightbox Photo Viewer */}
       <Modal
         open={!!lightboxPhoto}
         title={lightboxPhoto?.name ?? 'Photo'}
@@ -1553,7 +1385,6 @@ export function App() {
         )}
       </Modal>
 
-      {/* Shopping & List Modals */}
       <QuantityEditorModal
         item={qtyEditItem}
         offline={!online}
@@ -1579,7 +1410,6 @@ export function App() {
           try {
             await api.request(`/api/v1/lists/${activeList.id}/finish`, {
               method: 'POST',
-              listGrant: currentGrant(),
               idempotencyKey: finishKeyRef.current,
               body: {
                 expectedRevision: finishPreview.revision,
@@ -1587,7 +1417,7 @@ export function App() {
               },
             });
             setFinishModalOpen(false);
-            await openList(activeList.id, { listGrant: currentGrant() });
+            await openList(activeList.id);
             await fetchDirectory(cachePartition);
           } catch (err) {
             if (err instanceof ApiClientError && err.status === 409) {
@@ -1607,9 +1437,7 @@ export function App() {
           editItem?.hasPhoto ? (photoUrls[`${editItem.id}:${editItem.photoRevision ?? 1}`] ?? null) : null
         }
         canMoveUp={
-          !!editItem &&
-          !!activeList &&
-          activeList.items.findIndex((i) => i.id === editItem.id) > 0
+          !!editItem && !!activeList && activeList.items.findIndex((i) => i.id === editItem.id) > 0
         }
         canMoveDown={
           !!editItem &&
@@ -1621,22 +1449,20 @@ export function App() {
           if (!activeList || !editItem) return;
           await api.request(`/api/v1/lists/${activeList.id}/items/${editItem.id}`, {
             method: 'PATCH',
-            listGrant: currentGrant(),
             body: {
               baseItemRevision: editItem.revision,
               round: activeList.round,
               ...payload,
             },
           });
-          await openList(activeList.id, { listGrant: currentGrant() });
+          await openList(activeList.id);
         }}
         onDelete={async () => {
           if (!activeList || !editItem) return;
           await api.request(`/api/v1/lists/${activeList.id}/items/${editItem.id}`, {
             method: 'DELETE',
-            listGrant: currentGrant(),
           });
-          await openList(activeList.id, { listGrant: currentGrant() });
+          await openList(activeList.id);
           await fetchDirectory(cachePartition);
         }}
         onUploadPhoto={async (file) => {
@@ -1644,18 +1470,16 @@ export function App() {
           const compressed = await compressPhotoFile(file);
           await api.request(`/api/v1/lists/${activeList.id}/items/${editItem.id}/photo`, {
             method: 'PUT',
-            listGrant: currentGrant(),
             rawBody: compressed.blob,
           });
-          await openList(activeList.id, { listGrant: currentGrant() });
+          await openList(activeList.id);
         }}
         onRemovePhoto={async () => {
           if (!activeList || !editItem) return;
           await api.request(`/api/v1/lists/${activeList.id}/items/${editItem.id}/photo`, {
             method: 'DELETE',
-            listGrant: currentGrant(),
           });
-          await openList(activeList.id, { listGrant: currentGrant() });
+          await openList(activeList.id);
         }}
         onToggleUnavailable={async (next) => {
           if (!editItem) return;
@@ -1686,7 +1510,6 @@ export function App() {
           if (!activeList) return;
           await api.request(`/api/v1/lists/${activeList.id}/items/batch`, {
             method: 'POST',
-            listGrant: currentGrant(),
             body: {
               items: items.map((i) => ({
                 id: generateId('itm'),
@@ -1697,7 +1520,7 @@ export function App() {
             },
           });
           setQuickInput('');
-          await openList(activeList.id, { listGrant: currentGrant() });
+          await openList(activeList.id);
           await fetchDirectory(cachePartition);
         }}
       />
@@ -1706,30 +1529,17 @@ export function App() {
         open={newListOpen}
         defaultRetentionDays={defaultRetentionDays}
         onClose={() => setNewListOpen(false)}
-        onCreate={async ({ name, retentionDays, isPrivate, pin }) => {
-          let pinPayload:
-            | { salt: string; derivedKey: string; schemeVersion: number }
-            | undefined;
-          if (isPrivate && pin) {
-            const salt = generateSalt();
-            const derivedKey = await derivePasswordKey(pin, salt, pbkdf2Iterations);
-            pinPayload = { salt, derivedKey, schemeVersion: PBKDF2_SCHEME_VERSION };
-          }
-          const { data } = await api.request<{ id: string; listGrant?: string }>('/api/v1/lists', {
+        onCreate={async ({ name, retentionDays }) => {
+          const { data } = await api.request<{ id: string }>('/api/v1/lists', {
             method: 'POST',
             body: {
               id: generateId('lst'),
               name,
               retentionDays,
-              private: isPrivate,
-              pin: pinPayload,
             },
           });
-          if (data.listGrant) {
-            listGrantRef.current = { listId: data.id, grant: data.listGrant };
-          }
           await fetchDirectory(cachePartition);
-          await openList(data.id, { listGrant: data.listGrant });
+          await openList(data.id);
         }}
       />
 
@@ -1741,7 +1551,6 @@ export function App() {
           if (!activeList) return;
           await api.request(`/api/v1/lists/${activeList.id}`, {
             method: 'PATCH',
-            listGrant: currentGrant(),
             body: {
               expectedRevision: activeList.revision,
               name,
@@ -1750,45 +1559,31 @@ export function App() {
             },
           });
           await fetchDirectory(cachePartition);
-          await openList(activeList.id, { listGrant: currentGrant() });
+          await openList(activeList.id);
         }}
-        onDuplicate={async ({ name, pin }) => {
+        onDuplicate={async ({ name }) => {
           if (!activeList) return;
-          let pinPayload:
-            | { salt: string; derivedKey: string; schemeVersion: number }
-            | undefined;
-          if (activeList.privacy === 'private' && pin) {
-            const salt = generateSalt();
-            const derivedKey = await derivePasswordKey(pin, salt, pbkdf2Iterations);
-            pinPayload = { salt, derivedKey, schemeVersion: PBKDF2_SCHEME_VERSION };
-          }
-          const { data } = await api.request<{ id: string; listGrant?: string }>(
+          const { data } = await api.request<{ id: string }>(
             `/api/v1/lists/${activeList.id}/duplicate`,
             {
               method: 'POST',
-              listGrant: currentGrant(),
               body: {
                 sourceRevision: activeList.revision,
                 targetId: generateId('lst'),
                 name,
-                pin: pinPayload,
               },
             },
           );
-          if (data.listGrant) {
-            listGrantRef.current = { listId: data.id, grant: data.listGrant };
-          }
           await fetchDirectory(cachePartition);
-          await openList(data.id, { listGrant: data.listGrant });
+          await openList(data.id);
         }}
         onClear={async () => {
           if (!activeList) return;
           await api.request(`/api/v1/lists/${activeList.id}/clear`, {
             method: 'POST',
-            listGrant: currentGrant(),
             body: { expectedRevision: activeList.revision, round: activeList.round },
           });
-          await openList(activeList.id, { listGrant: currentGrant() });
+          await openList(activeList.id);
           await fetchDirectory(cachePartition);
         }}
         onDelete={async () => {
@@ -1796,57 +1591,23 @@ export function App() {
           const deletedId = activeList.id;
           await api.request(`/api/v1/lists/${deletedId}`, {
             method: 'DELETE',
-            listGrant: currentGrant(),
             body: { expectedRevision: activeList.revision },
           });
           if (cachePartition) {
             await deleteOrdinaryListSnapshot(cachePartition, deletedId).catch(() => undefined);
           }
-          listGrantRef.current = null;
           setActiveList(null);
           setActiveListId(null);
           const lists = await fetchDirectory(cachePartition);
-          const next = lists.find((l) => l.privacy === 'ordinary');
-          if (next) {
-            await openList(next.id);
+          if (lists[0]) {
+            await openList(lists[0].id);
           }
-        }}
-      />
-
-      <PrivateUnlockModal
-        open={!!privateUnlockTargetId}
-        offline={!online}
-        onClose={() => setPrivateUnlockTargetId(null)}
-        onUnlock={async (pin) => {
-          if (!privateUnlockTargetId) return;
-          const listId = privateUnlockTargetId;
-          const { data: params } = await api.request<{
-            salt: string;
-            schemeVersion: number;
-            iterations: number;
-          }>('/api/v1/auth/parameters', {
-            method: 'POST',
-            body: { purpose: 'list', listId },
-          });
-          const derivedKey = await derivePasswordKey(pin, params.salt, params.iterations);
-          const { data } = await api.request<{ listGrant: string }>(
-            `/api/v1/lists/${listId}/unlock`,
-            {
-              method: 'POST',
-              body: { derivedKey, schemeVersion: params.schemeVersion },
-            },
-          );
-          listGrantRef.current = { listId, grant: data.listGrant };
-          setPrivateUnlockTargetId(null);
-          await openList(listId, { listGrant: data.listGrant });
         }}
       />
 
       <ConflictModal
         op={activeConflict}
-        itemName={
-          activeList?.items.find((i) => i.id === activeConflict?.itemId)?.name ?? 'Item'
-        }
+        itemName={activeList?.items.find((i) => i.id === activeConflict?.itemId)?.name ?? 'Item'}
         onClose={() => setActiveConflict(null)}
         onUseLatest={async () => {
           if (!activeConflict) return;
@@ -1891,7 +1652,6 @@ export function App() {
         pendingCount={pendingCount}
         wakeLockEnabled={wakeLockEnabled}
         defaultRetentionDays={defaultRetentionDays}
-        pbkdf2Iterations={pbkdf2Iterations}
         directory={directory}
         onClose={() => setSettingsOpen(false)}
         onToggleWakeLock={async (next) => {
@@ -1899,7 +1659,7 @@ export function App() {
           await wakeLockRef.current.setEnabled(next);
         }}
         onLockApp={async () => {
-          lockActivePrivateList(true);
+          revokeAllPhotos();
           wakeLockRef.current.release();
           await setMetaValue('lockedFlag', true).catch(() => undefined);
           if (online) {
@@ -1909,7 +1669,7 @@ export function App() {
           setUnlockMessage('ListCub is locked.');
         }}
         onSignOut={async () => {
-          lockActivePrivateList(true);
+          revokeAllPhotos();
           wakeLockRef.current.release();
           if (online) {
             await api.request('/api/v1/auth/logout', { method: 'POST' }).catch(() => undefined);
@@ -1924,11 +1684,18 @@ export function App() {
         }}
         onDefaultRetentionChanged={(days) => setDefaultRetentionDays(days)}
         onDataChanged={async () => {
-          await fetchDirectory(cachePartition);
-          if (activeListId) await openList(activeListId, { listGrant: currentGrant() });
+          const lists = await fetchDirectory(cachePartition);
+          if (activeListId && lists.some((l) => l.id === activeListId)) {
+            await openList(activeListId);
+          } else if (lists[0]) {
+            await openList(lists[0].id);
+          } else {
+            setActiveList(null);
+            setActiveListId(null);
+          }
         }}
         onForceRelogin={async (msg) => {
-          lockActivePrivateList(false);
+          revokeAllPhotos();
           await clearAllOfflineData().catch(() => undefined);
           setQueuedOps([]);
           setDirectory([]);

@@ -13,7 +13,7 @@ import {
   evaluateOfflineOp,
   validateTransferDocument,
 } from '../../src/domain/index.js';
-import { isValidAccessPasscode, isValidAdminPasscode, isValidListPin } from '../../src/contracts/index.js';
+import { isValidAccessPasscode } from '../../src/contracts/index.js';
 
 describe('Domain: milli-unit quantity arithmetic', () => {
   it('parses integer and decimal strings without floating point drift', () => {
@@ -94,15 +94,12 @@ describe('Domain: retention, credentials, conflict & JSON transfer validation', 
     expect(isExpired(null, dec19 + 999999)).toBe(false);
   });
 
-  it('validates passcode formats preserving leading zeros', () => {
+  it('validates ACCESS_PASSCODE length (6-128 chars) preserving leading zeros', () => {
     expect(isValidAccessPasscode('001234')).toBe(true);
-    expect(isValidAccessPasscode('Abc123')).toBe(true);
+    expect(isValidAccessPasscode('Abc123!')).toBe(true);
     expect(isValidAccessPasscode('12345')).toBe(false);
-    expect(isValidAccessPasscode('abcdef')).toBe(false);
-    expect(isValidAdminPasscode('short')).toBe(false);
-    expect(isValidAdminPasscode('correct-horse-battery')).toBe(true);
-    expect(isValidListPin('000123')).toBe(true);
-    expect(isValidListPin('12345a')).toBe(false);
+    expect(isValidAccessPasscode('abcdef')).toBe(true);
+    expect(isValidAccessPasscode('a'.repeat(129))).toBe(false);
   });
 
   it('evaluates offline conflicts per TDD §6.3', () => {

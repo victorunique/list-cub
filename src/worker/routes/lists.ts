@@ -5,7 +5,6 @@ import {
   deleteListSchema,
   duplicateListSchema,
   finishOrClearSchema,
-  unlockListSchema,
   updateListSchema,
   type FinishPreviewDto,
   type ItemDto,
@@ -20,33 +19,16 @@ import {
   remainingMilli,
   validateRetentionDays,
 } from '../../domain/index.js';
-import {
-  requireSession,
-  verifyAndConsumeActionGrant,
-  verifyListGrant,
-} from '../auth.js';
-import {
-  computeCredentialVerifier,
-  computeRequestFingerprint,
-  randomId,
-  randomToken,
-  sha256Hex,
-  verifyCredentialVerifier,
-} from '../crypto.js';
-import {
-  LIST_GRANT_TTL_SECONDS,
-  apiError,
-  type AppContext,
-} from '../http.js';
-import { checkRateLimit, recordRateLimitFailure, resetSourceRateLimit } from '../rate-limit.js';
-import type { AppVariables, Env, SessionContext } from '../types.js';
+import { requireSession } from '../auth.js';
+import { computeRequestFingerprint, randomId } from '../crypto.js';
+import { apiError, type AppContext } from '../http.js';
+import type { AppVariables, Env } from '../types.js';
 
 export const listsRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
-interface ListRow {
+export interface ListRow {
   id: string;
   name: string;
-  privacy: 'ordinary' | 'private';
   revision: number;
   round: number;
   retention_days: number | null;
@@ -92,16 +74,15 @@ export function mapItemRowToDto(row: ItemRow): ItemDto {
 }
 
 /**
- * Load a non-expired list and enforce private list grant before returning any metadata.
+ * Load a non-expired list.
  */
 export async function requireAccessibleList(
   c: AppContext,
-  session: SessionContext,
   listId: string,
-): Promise<{ list: ListRow; listGrantDigest: string | null } | { error: Response }> {
+): Promise<{ list: ListRow } | { error: Response }> {
   const now = c.get('now');
   const list = await c.env.DB.prepare(
-    `SELECT id, name, privacy, revision, round, retention_days, modified_at, expires_at, created_at, sort_order
+    `SELECT id, name, revision, round, retention_days, modified_at, expires_at, created_at, sort_order
      FROM lists
      WHERE id = ?1 AND (expires_at IS NULL OR expires_at > ?2)`,
   )
@@ -112,15 +93,7 @@ export async function requireAccessibleList(
     return { error: apiError(c, 404, ErrorCode.RESOURCE_UNAVAILABLE) };
   }
 
-  if (list.privacy === 'private') {
-    const grant = await verifyListGrant(c, session, list.id);
-    if (!grant) {
-      return { error: apiError(c, 403, ErrorCode.NOT_AUTHORISED) };
-    }
-    return { list, listGrantDigest: grant.grantDigest };
-  }
-
-  return { list, listGrantDigest: null };
+  return { list };
 }
 
 /**
@@ -137,14 +110,14 @@ listsRoutes.get('/sync', async (c) => {
   const expRow = await c.env.DB.prepare(
     `SELECT MIN(expires_at) AS earliest
      FROM lists
-     WHERE privacy = 'ordinary' AND expires_at IS NOT NULL AND expires_at > ?1`,
+     WHERE expires_at IS NOT NULL AND expires_at > ?1`,
   )
     .bind(now)
     .first<{ earliest: number | null }>();
 
   let currentList: SyncResponseDto['currentList'];
   if (listId) {
-    const listRes = await requireAccessibleList(c, auth.session, listId);
+    const listRes = await requireAccessibleList(c, listId);
     if ('list' in listRes) {
       currentList = {
         id: listRes.list.id,
@@ -168,7 +141,7 @@ listsRoutes.get('/sync', async (c) => {
   const body: SyncResponseDto = {
     publicRev: auth.session.publicRev,
     serverTime: now,
-    earliestOrdinaryExpiry: expRow?.earliest ?? null,
+    earliestExpiry: expRow?.earliest ?? null,
     ...(currentList ? { currentList } : {}),
   };
   return c.json(body);
@@ -176,7 +149,6 @@ listsRoutes.get('/sync', async (c) => {
 
 /**
  * GET /api/v1/lists
- * Dedicated directory projection: locked private lists return ONLY { id, privacy: 'private' }.
  */
 listsRoutes.get('/lists', async (c) => {
   const auth = await requireSession(c);
@@ -184,14 +156,11 @@ listsRoutes.get('/lists', async (c) => {
 
   const now = c.get('now');
   const rows = await c.env.DB.prepare(
-    `SELECT l.id, l.privacy, l.name, l.revision, l.round, l.retention_days, l.modified_at, l.expires_at,
-            CASE WHEN l.privacy = 'ordinary' THEN (
-              SELECT COUNT(*) FROM items AS i WHERE i.list_id = l.id
-            ) ELSE 0 END AS total_count,
-            CASE WHEN l.privacy = 'ordinary' THEN (
-              SELECT COUNT(*) FROM items AS i WHERE i.list_id = l.id
-                AND NOT ((i.target IS NULL AND i.checked = 1) OR (i.target IS NOT NULL AND i.bought >= i.target))
-            ) ELSE 0 END AS remaining_count
+    `SELECT l.id, l.name, l.revision, l.round, l.retention_days, l.modified_at, l.expires_at,
+            (SELECT COUNT(*) FROM items AS i WHERE i.list_id = l.id) AS total_count,
+            (SELECT COUNT(*) FROM items AS i WHERE i.list_id = l.id
+              AND NOT ((i.target IS NULL AND i.checked = 1) OR (i.target IS NOT NULL AND i.bought >= i.target))
+            ) AS remaining_count
      FROM lists AS l
      WHERE l.expires_at IS NULL OR l.expires_at > ?1
      ORDER BY l.sort_order ASC, l.created_at ASC, l.id ASC`,
@@ -199,7 +168,6 @@ listsRoutes.get('/lists', async (c) => {
     .bind(now)
     .all<{
       id: string;
-      privacy: 'ordinary' | 'private';
       name: string;
       revision: number;
       round: number;
@@ -210,23 +178,17 @@ listsRoutes.get('/lists', async (c) => {
       remaining_count: number;
     }>();
 
-  const entries: ListDirectoryEntry[] = rows.results.map((r) => {
-    if (r.privacy === 'private') {
-      return { id: r.id, privacy: 'private' };
-    }
-    return {
-      id: r.id,
-      privacy: 'ordinary',
-      name: r.name,
-      remainingCount: r.remaining_count,
-      totalCount: r.total_count,
-      revision: r.revision,
-      round: r.round,
-      retentionDays: r.retention_days,
-      modifiedAt: r.modified_at,
-      expiresAt: r.expires_at,
-    };
-  });
+  const entries: ListDirectoryEntry[] = rows.results.map((r) => ({
+    id: r.id,
+    name: r.name,
+    remainingCount: r.remaining_count,
+    totalCount: r.total_count,
+    revision: r.revision,
+    round: r.round,
+    retentionDays: r.retention_days,
+    modifiedAt: r.modified_at,
+    expiresAt: r.expires_at,
+  }));
 
   return c.json({
     publicRev: auth.session.publicRev,
@@ -237,7 +199,6 @@ listsRoutes.get('/lists', async (c) => {
 
 /**
  * POST /api/v1/lists
- * Creates a new ordinary or private list. Private list requires PIN credential payload.
  */
 listsRoutes.post('/lists', async (c) => {
   const auth = await requireSession(c, { requireCsrf: true });
@@ -247,9 +208,6 @@ listsRoutes.post('/lists', async (c) => {
   if (!parsed.success) return apiError(c, 400, ErrorCode.INVALID_INPUT);
 
   const data = parsed.data;
-  if (data.private && !data.pin) {
-    return apiError(c, 400, ErrorCode.INVALID_INPUT);
-  }
   const retentionDays =
     data.retentionDays !== undefined ? data.retentionDays : auth.session.defaultDays;
   if (!validateRetentionDays(retentionDays)) {
@@ -265,162 +223,36 @@ listsRoutes.post('/lists', async (c) => {
   ).first<{ max_sort: number }>();
   const sortOrder = (maxSortRow?.max_sort ?? 0) + 10;
 
-  const statements: D1PreparedStatement[] = [
-    c.env.DB.prepare(
-      `INSERT INTO lists (id, name, privacy, revision, round, retention_days, modified_at, expires_at, created_at, sort_order)
-       VALUES (?1, ?2, ?3, 1, 1, ?4, ?5, ?6, ?5, ?7)`,
-    ).bind(
-      listId,
-      data.name,
-      data.private ? 'private' : 'ordinary',
-      retentionDays,
-      now,
-      expiresAt,
-      sortOrder,
-    ),
-    c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'),
-  ];
-
-  let listGrant: string | undefined;
-  let grantExpiresAt: number | undefined;
-
-  if (data.private && data.pin) {
-    const verifier = await computeCredentialVerifier(c.env.SERVER_PEPPER, {
-      purpose: 'list',
-      targetId: listId,
-      salt: data.pin.salt,
-      derivedKey: data.pin.derivedKey,
-      schemeVersion: data.pin.schemeVersion,
-    });
-    statements.push(
-      c.env.DB.prepare(
-        `INSERT INTO list_pins (list_id, salt, verifier, scheme_version, pin_rev)
-         VALUES (?1, ?2, ?3, ?4, 1)`,
-      ).bind(listId, data.pin.salt, verifier, data.pin.schemeVersion),
-    );
-
-    // Issue immediate session-bound list grant so creator enters the new private list right away
-    listGrant = randomToken(32);
-    const grantDigest = await sha256Hex(listGrant);
-    grantExpiresAt = now + LIST_GRANT_TTL_SECONDS;
-    statements.push(
-      c.env.DB.prepare(
-        `INSERT INTO grants (digest, session_hash, scope, action, list_id, pin_rev, expires_at, used_at)
-         VALUES (?1, ?2, 'list', NULL, ?3, 1, ?4, NULL)`,
-      ).bind(grantDigest, auth.session.tokenHash, listId, grantExpiresAt),
-    );
-  }
-
   try {
-    await c.env.DB.batch(statements);
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO lists (id, name, privacy, revision, round, retention_days, modified_at, expires_at, created_at, sort_order)
+         VALUES (?1, ?2, 'ordinary', 1, 1, ?3, ?4, ?5, ?4, ?6)`,
+      ).bind(listId, data.name, retentionDays, now, expiresAt, sortOrder),
+      c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'),
+    ]);
   } catch {
-    // Check if idempotent retry with same ID already created it
     const exists = await c.env.DB.prepare('SELECT id FROM lists WHERE id = ?1')
       .bind(listId)
       .first();
     if (exists) {
-      return c.json({ id: listId, ...(listGrant ? { listGrant, grantExpiresAt } : {}) }, 200);
+      return c.json({ id: listId }, 200);
     }
     return apiError(c, 500, ErrorCode.TEMPORARILY_UNAVAILABLE);
   }
 
-  return c.json({ id: listId, ...(listGrant ? { listGrant, grantExpiresAt } : {}) }, 201);
-});
-
-/**
- * POST /api/v1/lists/:id/unlock
- * Verifies PIN online and issues short-lived memory-only X-List-Grant (max 15 min).
- */
-listsRoutes.post('/lists/:id/unlock', async (c) => {
-  const auth = await requireSession(c, { requireCsrf: true });
-  if ('error' in auth) return auth.error;
-
-  const listId = c.req.param('id');
-  const rl = await checkRateLimit(c, 'list-unlock', listId);
-  if (!rl.allowed) return apiError(c, 429, ErrorCode.RATE_LIMITED, { retryAfter: rl.retryAfter });
-
-  const parsed = unlockListSchema.safeParse(await c.req.json().catch(() => null));
-  if (!parsed.success) return apiError(c, 400, ErrorCode.INVALID_INPUT);
-
-  const now = c.get('now');
-  const row = await c.env.DB.prepare(
-    `SELECT p.salt, p.verifier, p.scheme_version, p.pin_rev
-     FROM list_pins AS p
-     JOIN lists AS l ON l.id = p.list_id
-     WHERE p.list_id = ?1 AND l.privacy = 'private'
-       AND (l.expires_at IS NULL OR l.expires_at > ?2)`,
-  )
-    .bind(listId, now)
-    .first<{ salt: string; verifier: string; scheme_version: number; pin_rev: number }>();
-
-  if (!row || parsed.data.schemeVersion !== row.scheme_version) {
-    return apiError(c, 404, ErrorCode.RESOURCE_UNAVAILABLE);
-  }
-
-  const valid = await verifyCredentialVerifier(
-    c.env.SERVER_PEPPER,
-    {
-      purpose: 'list',
-      targetId: listId,
-      salt: row.salt,
-      derivedKey: parsed.data.derivedKey,
-      schemeVersion: row.scheme_version,
-    },
-    row.verifier,
-  );
-
-  if (!valid) {
-    const retryAfter = await recordRateLimitFailure(c, rl);
-    if (retryAfter > 0) return apiError(c, 429, ErrorCode.RATE_LIMITED, { retryAfter });
-    return apiError(c, 403, ErrorCode.NOT_AUTHORISED);
-  }
-
-  await resetSourceRateLimit(c, rl);
-
-  const rawGrant = randomToken(32);
-  const digest = await sha256Hex(rawGrant);
-  const expiresAt = now + LIST_GRANT_TTL_SECONDS;
-
-  await c.env.DB.prepare(
-    `INSERT INTO grants (digest, session_hash, scope, action, list_id, pin_rev, expires_at, used_at)
-     VALUES (?1, ?2, 'list', NULL, ?3, ?4, ?5, NULL)`,
-  )
-    .bind(digest, auth.session.tokenHash, listId, row.pin_rev, expiresAt)
-    .run();
-
-  return c.json({ listGrant: rawGrant, expiresAt });
-});
-
-/**
- * POST /api/v1/lists/:id/lock
- * Revokes the caller's active X-List-Grant on the server.
- */
-listsRoutes.post('/lists/:id/lock', async (c) => {
-  const auth = await requireSession(c, { requireCsrf: true });
-  if ('error' in auth) return auth.error;
-
-  const rawGrant = c.req.header('x-list-grant');
-  if (rawGrant) {
-    const digest = await sha256Hex(rawGrant);
-    await c.env.DB.prepare(
-      'DELETE FROM grants WHERE digest = ?1 AND session_hash = ?2',
-    )
-      .bind(digest, auth.session.tokenHash)
-      .run();
-  }
-  return c.body(null, 204);
+  return c.json({ id: listId }, 201);
 });
 
 /**
  * GET /api/v1/lists/:id
- * Returns full list snapshot with items (excluding photo blobs; includes hasPhoto/photoRevision).
  */
 listsRoutes.get('/lists/:id', async (c) => {
   const auth = await requireSession(c);
   if ('error' in auth) return auth.error;
 
   const listId = c.req.param('id');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const itemsRes = await c.env.DB.prepare(
@@ -438,7 +270,6 @@ listsRoutes.get('/lists/:id', async (c) => {
   const snapshot: ListSnapshotDto = {
     id: access.list.id,
     name: access.list.name,
-    privacy: access.list.privacy,
     revision: access.list.revision,
     round: access.list.round,
     retentionDays: access.list.retention_days,
@@ -451,15 +282,13 @@ listsRoutes.get('/lists/:id', async (c) => {
 
 /**
  * PATCH /api/v1/lists/:id
- * Rename list and/or change retention policy.
- * Changing ONLY retentionDays preserves original modified_at (FR-RET-01).
  */
 listsRoutes.patch('/lists/:id', async (c) => {
   const auth = await requireSession(c, { requireCsrf: true });
   if ('error' in auth) return auth.error;
 
   const listId = c.req.param('id');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const parsed = updateListSchema.safeParse(await c.req.json().catch(() => null));
@@ -492,26 +321,21 @@ listsRoutes.patch('/lists/:id', async (c) => {
   const nextModifiedAt = nameChanged ? now : list.modified_at;
   const nextExpiresAt = computeExpiresAt(nextModifiedAt, nextRetention);
 
-  // If retention-only change would immediately expire the list, require explicit confirmation
   if (!nameChanged && retentionChanged && isExpired(nextExpiresAt, now) && !data.confirmImmediateExpiry) {
     return apiError(c, 409, ErrorCode.IMMEDIATE_EXPIRY_CONFIRM, {
       details: { expiresAt: nextExpiresAt },
     });
   }
 
-  const stmts: D1PreparedStatement[] = [
+  const res = await c.env.DB.batch([
     c.env.DB.prepare(
       `UPDATE lists
        SET name = ?1, retention_days = ?2, modified_at = ?3, expires_at = ?4, revision = revision + 1
        WHERE id = ?5 AND revision = ?6`,
     ).bind(nextName, nextRetention, nextModifiedAt, nextExpiresAt, list.id, list.revision),
-  ];
+    c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'),
+  ]);
 
-  if (list.privacy === 'ordinary') {
-    stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
-  }
-
-  const res = await c.env.DB.batch(stmts);
   if ((res[0]?.meta.changes ?? 0) !== 1) {
     return apiError(c, 409, ErrorCode.ITEM_CHANGED);
   }
@@ -528,15 +352,13 @@ listsRoutes.patch('/lists/:id', async (c) => {
 
 /**
  * POST /api/v1/lists/:id/duplicate
- * Duplicates a list in-DB (including photos), resetting bought/checked/unavailable.
- * Private source requires a new PIN (never silently downgraded to ordinary).
  */
 listsRoutes.post('/lists/:id/duplicate', async (c) => {
   const auth = await requireSession(c, { requireCsrf: true });
   if ('error' in auth) return auth.error;
 
   const sourceId = c.req.param('id');
-  const access = await requireAccessibleList(c, auth.session, sourceId);
+  const access = await requireAccessibleList(c, sourceId);
   if ('error' in access) return access.error;
 
   const parsed = duplicateListSchema.safeParse(await c.req.json().catch(() => null));
@@ -544,11 +366,6 @@ listsRoutes.post('/lists/:id/duplicate', async (c) => {
 
   const { list: source } = access;
   const data = parsed.data;
-
-  if (source.privacy === 'private' && !data.pin) {
-    return apiError(c, 400, ErrorCode.INVALID_INPUT);
-  }
-
   const now = c.get('now');
   const targetId = data.targetId ?? randomId('lst');
   const targetExpiresAt = computeExpiresAt(now, source.retention_days);
@@ -558,7 +375,6 @@ listsRoutes.post('/lists/:id/duplicate', async (c) => {
   ).first<{ max_sort: number }>();
   const sortOrder = (maxSortRow?.max_sort ?? 0) + 10;
 
-  // Fetch only item IDs (no photo blobs!) to build stable ID mapping for in-DB photo copy
   const srcItems = await c.env.DB.prepare(
     'SELECT id FROM items WHERE list_id = ?1 ORDER BY position ASC, id ASC',
   )
@@ -568,47 +384,10 @@ listsRoutes.post('/lists/:id/duplicate', async (c) => {
   const stmts: D1PreparedStatement[] = [
     c.env.DB.prepare(
       `INSERT INTO lists (id, name, privacy, revision, round, retention_days, modified_at, expires_at, created_at, sort_order)
-       VALUES (?1, ?2, ?3, 1, 1, ?4, ?5, ?6, ?5, ?7)`,
-    ).bind(
-      targetId,
-      data.name,
-      source.privacy,
-      source.retention_days,
-      now,
-      targetExpiresAt,
-      sortOrder,
-    ),
+       VALUES (?1, ?2, 'ordinary', 1, 1, ?3, ?4, ?5, ?4, ?6)`,
+    ).bind(targetId, data.name, source.retention_days, now, targetExpiresAt, sortOrder),
     c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'),
   ];
-
-  let listGrant: string | undefined;
-  let grantExpiresAt: number | undefined;
-
-  if (source.privacy === 'private' && data.pin) {
-    const verifier = await computeCredentialVerifier(c.env.SERVER_PEPPER, {
-      purpose: 'list',
-      targetId,
-      salt: data.pin.salt,
-      derivedKey: data.pin.derivedKey,
-      schemeVersion: data.pin.schemeVersion,
-    });
-    stmts.push(
-      c.env.DB.prepare(
-        `INSERT INTO list_pins (list_id, salt, verifier, scheme_version, pin_rev)
-         VALUES (?1, ?2, ?3, ?4, 1)`,
-      ).bind(targetId, data.pin.salt, verifier, data.pin.schemeVersion),
-    );
-
-    listGrant = randomToken(32);
-    const grantDigest = await sha256Hex(listGrant);
-    grantExpiresAt = now + LIST_GRANT_TTL_SECONDS;
-    stmts.push(
-      c.env.DB.prepare(
-        `INSERT INTO grants (digest, session_hash, scope, action, list_id, pin_rev, expires_at, used_at)
-         VALUES (?1, ?2, 'list', NULL, ?3, 1, ?4, NULL)`,
-      ).bind(grantDigest, auth.session.tokenHash, targetId, grantExpiresAt),
-    );
-  }
 
   for (const row of srcItems.results) {
     const newItemId = randomId('itm');
@@ -629,19 +408,18 @@ listsRoutes.post('/lists/:id/duplicate', async (c) => {
   }
 
   await c.env.DB.batch(stmts);
-  return c.json({ id: targetId, ...(listGrant ? { listGrant, grantExpiresAt } : {}) }, 201);
+  return c.json({ id: targetId }, 201);
 });
 
 /**
  * POST /api/v1/lists/:id/clear
- * Removes all items and cascaded photos while preserving list name, privacy, and retention.
  */
 listsRoutes.post('/lists/:id/clear', async (c) => {
   const auth = await requireSession(c, { requireCsrf: true });
   if ('error' in auth) return auth.error;
 
   const listId = c.req.param('id');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const parsed = finishOrClearSchema.safeParse(await c.req.json().catch(() => null));
@@ -664,32 +442,27 @@ listsRoutes.post('/lists/:id/clear', async (c) => {
 
   const now = c.get('now');
   const nextExpiresAt = computeExpiresAt(now, list.retention_days);
-  const stmts: D1PreparedStatement[] = [
+  await c.env.DB.batch([
     c.env.DB.prepare('DELETE FROM items WHERE list_id = ?1').bind(list.id),
     c.env.DB.prepare(
       `UPDATE lists
        SET revision = revision + 1, round = round + 1, modified_at = ?2, expires_at = ?3
        WHERE id = ?1 AND revision = ?4 AND round = ?5`,
     ).bind(list.id, now, nextExpiresAt, list.revision, list.round),
-  ];
-  if (list.privacy === 'ordinary') {
-    stmts.push(c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'));
-  }
-
-  await c.env.DB.batch(stmts);
+    c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'),
+  ]);
   return c.json({ cleared: true, revision: list.revision + 1, round: list.round + 1 });
 });
 
 /**
  * DELETE /api/v1/lists/:id
- * Family member (or private list PIN holder) permanently deletes the list and cascaded contents.
  */
 listsRoutes.delete('/lists/:id', async (c) => {
   const auth = await requireSession(c, { requireCsrf: true });
   if ('error' in auth) return auth.error;
 
   const listId = c.req.param('id');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const body = await c.req.json().catch(() => null);
@@ -715,39 +488,14 @@ listsRoutes.delete('/lists/:id', async (c) => {
 });
 
 /**
- * POST /api/v1/admin/lists/:id/destroy
- * Admin-only exception to irreversibly destroy a locked private list without PIN.
- * Requires one-time action grant bound to targetListId. Returns 204 with zero content leaked.
- */
-listsRoutes.post('/admin/lists/:id/destroy', async (c) => {
-  const auth = await requireSession(c, { requireCsrf: true });
-  if ('error' in auth) return auth.error;
-
-  const listId = c.req.param('id');
-  const action = await verifyAndConsumeActionGrant(c, auth.session, 'destroy_private', listId);
-  if ('error' in action) return action.error;
-
-  const res = await c.env.DB.batch([
-    c.env.DB.prepare("DELETE FROM lists WHERE id = ?1 AND privacy = 'private'").bind(listId),
-    c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'),
-  ]);
-
-  if ((res[0]?.meta.changes ?? 0) !== 1) {
-    return apiError(c, 404, ErrorCode.RESOURCE_UNAVAILABLE);
-  }
-  return c.body(null, 204);
-});
-
-/**
  * GET /api/v1/lists/:id/finish-preview
- * Computes removal/keep counts and partial remainders for Finish Shopping confirmation.
  */
 listsRoutes.get('/lists/:id/finish-preview', async (c) => {
   const auth = await requireSession(c);
   if ('error' in auth) return auth.error;
 
   const listId = c.req.param('id');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const itemsRes = await c.env.DB.prepare(
@@ -806,14 +554,14 @@ listsRoutes.get('/lists/:id/finish-preview', async (c) => {
 
 /**
  * POST /api/v1/lists/:id/finish
- * Executes TDD §4.2 5-statement atomic D1 batch with Idempotency-Key receipt.
+ * Executes 5-statement atomic D1 batch with Idempotency-Key receipt.
  */
 listsRoutes.post('/lists/:id/finish', async (c) => {
   const auth = await requireSession(c, { requireCsrf: true });
   if ('error' in auth) return auth.error;
 
   const listId = c.req.param('id');
-  const access = await requireAccessibleList(c, auth.session, listId);
+  const access = await requireAccessibleList(c, listId);
   if ('error' in access) return access.error;
 
   const parsed = finishOrClearSchema.safeParse(await c.req.json().catch(() => null));
@@ -821,13 +569,12 @@ listsRoutes.post('/lists/:id/finish', async (c) => {
 
   const idempotencyKey = c.req.header('idempotency-key')?.trim() || randomId('fin');
   const fingerprint = await computeRequestFingerprint(
-    c.env.SERVER_PEPPER,
+    c.env.ACCESS_PASSCODE,
     'finish_shopping',
     listId,
     parsed.data,
   );
 
-  // Check existing receipt first (idempotent retry protection)
   const existingReceipt = await c.env.DB.prepare(
     'SELECT request_hash, scope_id FROM receipts WHERE request_id = ?1',
   )
@@ -856,12 +603,6 @@ listsRoutes.post('/lists/:id/finish', async (c) => {
            WHERE l.id = ?3 AND l.revision = ?5 AND l.round = ?6
              AND s.revoked_at IS NULL AND s.expires_at > ?7
              AND (l.expires_at IS NULL OR l.expires_at > ?7)
-             AND (l.privacy = 'ordinary' OR EXISTS (
-               SELECT 1 FROM grants AS g
-               JOIN list_pins AS p ON p.list_id = g.list_id AND p.pin_rev = g.pin_rev
-               WHERE g.digest = ?8 AND g.scope = 'list' AND g.session_hash = s.token_hash
-                 AND g.list_id = l.id AND g.used_at IS NULL AND g.expires_at > ?7
-             ))
              AND EXISTS (
                SELECT 1 FROM items AS i WHERE i.list_id = l.id
                  AND (i.checked = 1 OR i.bought > 0 OR i.unavailable = 1)
@@ -875,7 +616,6 @@ listsRoutes.post('/lists/:id/finish', async (c) => {
         expectedRevision,
         round,
         now,
-        access.listGrantDigest ?? '',
       ),
       c.env.DB.prepare(
         `DELETE FROM items
@@ -894,13 +634,9 @@ listsRoutes.post('/lists/:id/finish', async (c) => {
              expires_at = CASE WHEN retention_days IS NULL THEN NULL ELSE ?2 + retention_days * 86400 END
          WHERE id = ?1`,
       ).bind(listId, now),
-      c.env.DB.prepare(
-        `UPDATE instance SET public_rev = public_rev + 1
-         WHERE id = 1 AND EXISTS (SELECT 1 FROM lists WHERE id = ?1 AND privacy = 'ordinary')`,
-      ).bind(listId),
+      c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'),
     ]);
   } catch {
-    // Re-read receipt to see if concurrent identical request succeeded
     const afterReceipt = await c.env.DB.prepare(
       'SELECT request_hash, scope_id FROM receipts WHERE request_id = ?1',
     )
@@ -913,7 +649,6 @@ listsRoutes.post('/lists/:id/finish', async (c) => {
       return apiError(c, 409, ErrorCode.KEY_REUSED);
     }
 
-    // Check whether list changed or had no changes
     const freshList = await c.env.DB.prepare(
       'SELECT revision, round, expires_at FROM lists WHERE id = ?1',
     )

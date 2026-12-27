@@ -9,7 +9,6 @@ import {
   remainingMilli,
   type ParsedDraftItem,
 } from '@domain/index';
-import { isValidListPin } from '@contracts/index';
 import { Modal } from './Modal.js';
 import type { QueuedProgressOp } from '../offline/db.js';
 
@@ -787,21 +786,13 @@ export function NewListModal({
   open: boolean;
   defaultRetentionDays: number | null;
   onClose: () => void;
-  onCreate: (input: {
-    name: string;
-    retentionDays: number | null;
-    isPrivate: boolean;
-    pin?: string;
-  }) => Promise<void>;
+  onCreate: (input: { name: string; retentionDays: number | null }) => Promise<void>;
 }) {
   const [name, setName] = useState('');
   const [retChoice, setRetChoice] = useState<string>(
     defaultRetentionDays === null ? 'never' : String(defaultRetentionDays),
   );
   const [customDays, setCustomDays] = useState('14');
-  const [isPrivate, setIsPrivate] = useState(false);
-  const [pin, setPin] = useState('');
-  const [pinConfirm, setPinConfirm] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -809,9 +800,6 @@ export function NewListModal({
     if (open) {
       setName('');
       setRetChoice(defaultRetentionDays === null ? 'never' : String(defaultRetentionDays));
-      setIsPrivate(false);
-      setPin('');
-      setPinConfirm('');
       setError('');
     }
   }, [open, defaultRetentionDays]);
@@ -836,21 +824,10 @@ export function NewListModal({
       retentionDays = Number(retChoice);
     }
 
-    if (isPrivate) {
-      if (!isValidListPin(pin)) {
-        setError('Private list PIN must be exactly 6 digits.');
-        return;
-      }
-      if (pin !== pinConfirm) {
-        setError('PINs do not match.');
-        return;
-      }
-    }
-
     setBusy(true);
     setError('');
     try {
-      await onCreate({ name: name.trim(), retentionDays, isPrivate, pin: isPrivate ? pin : undefined });
+      await onCreate({ name: name.trim(), retentionDays });
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Couldn’t create list.');
@@ -900,48 +877,6 @@ export function NewListModal({
           </label>
         )}
 
-        <label className="row" style={{ fontWeight: 700, cursor: 'pointer' }}>
-          <input
-            type="checkbox"
-            checked={isPrivate}
-            onChange={(e) => setIsPrivate(e.target.checked)}
-            data-testid="new-list-private-checkbox"
-          />
-          <span>Private list (requires 6-digit PIN)</span>
-        </label>
-
-        {isPrivate && (
-          <>
-            <p className="small">
-              Locked private lists appear only as “Private list” and require an internet connection to unlock.
-            </p>
-            <label className="field">
-              6-digit PIN
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                value={pin}
-                onChange={(e) => setPin(e.target.value)}
-                data-testid="new-list-pin-input"
-                required
-              />
-            </label>
-            <label className="field">
-              Confirm PIN
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                value={pinConfirm}
-                onChange={(e) => setPinConfirm(e.target.value)}
-                data-testid="new-list-pin-confirm"
-                required
-              />
-            </label>
-          </>
-        )}
-
         {error && (
           <div className="error-box" role="alert">
             {error}
@@ -970,7 +905,7 @@ export function ListSettingsModal({
   list: ListSnapshotDto | null;
   onClose: () => void;
   onUpdate: (input: { name: string; retentionDays: number | null; confirmImmediateExpiry?: boolean }) => Promise<void>;
-  onDuplicate: (input: { name: string; pin?: string }) => Promise<void>;
+  onDuplicate: (input: { name: string }) => Promise<void>;
   onClear: () => Promise<void>;
   onDelete: () => Promise<void>;
 }) {
@@ -979,7 +914,6 @@ export function ListSettingsModal({
   const [retChoice, setRetChoice] = useState('14');
   const [customDays, setCustomDays] = useState('14');
   const [dupName, setDupName] = useState('');
-  const [dupPin, setDupPin] = useState('');
   const [needImmediateConfirm, setNeedImmediateConfirm] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -996,7 +930,6 @@ export function ListSettingsModal({
       );
       setCustomDays(String(list.retentionDays ?? 14));
       setDupName(`${list.name} (copy)`);
-      setDupPin('');
       setNeedImmediateConfirm(false);
       setError('');
     }
@@ -1126,14 +1059,10 @@ export function ListSettingsModal({
           style={{ display: 'grid', gap: 13 }}
           onSubmit={async (e) => {
             e.preventDefault();
-            if (list.privacy === 'private' && !isValidListPin(dupPin)) {
-              setError('Set a new 6-digit PIN for the private copy.');
-              return;
-            }
             setBusy(true);
             setError('');
             try {
-              await onDuplicate({ name: dupName.trim(), pin: list.privacy === 'private' ? dupPin : undefined });
+              await onDuplicate({ name: dupName.trim() });
               onClose();
             } catch (err) {
               setError(err instanceof Error ? err.message : 'Couldn’t duplicate list.');
@@ -1149,19 +1078,6 @@ export function ListSettingsModal({
             New list name
             <input type="text" value={dupName} onChange={(e) => setDupName(e.target.value)} required />
           </label>
-          {list.privacy === 'private' && (
-            <label className="field">
-              New 6-digit PIN for copy
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={6}
-                value={dupPin}
-                onChange={(e) => setDupPin(e.target.value)}
-                required
-              />
-            </label>
-          )}
           <div className="row">
             <button type="button" className="btn secondary" onClick={() => setMode('menu')}>
               Back
@@ -1226,88 +1142,7 @@ export function ListSettingsModal({
   );
 }
 
-// --- 7. Private List Unlock Modal (UX-01) ---
-export function PrivateUnlockModal({
-  open,
-  offline,
-  onClose,
-  onUnlock,
-}: {
-  open: boolean;
-  offline: boolean;
-  onClose: () => void;
-  onUnlock: (pin: string) => Promise<void>;
-}) {
-  const [pin, setPin] = useState('');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-
-  useEffect(() => {
-    if (open) {
-      setPin('');
-      setError('');
-    }
-  }, [open]);
-
-  return (
-    <Modal open={open} title="Private list" onClose={onClose} testId="private-unlock-modal">
-      {offline ? (
-        <div className="warn-box">Connect to open a private list.</div>
-      ) : (
-        <form
-          style={{ display: 'grid', gap: 14 }}
-          onSubmit={async (e) => {
-            e.preventDefault();
-            if (!isValidListPin(pin)) {
-              setError('Enter the 6-digit list PIN.');
-              return;
-            }
-            setBusy(true);
-            setError('');
-            try {
-              await onUnlock(pin);
-              setPin('');
-              onClose();
-            } catch (err) {
-              setError(err instanceof Error ? err.message : 'Incorrect PIN.');
-            } finally {
-              setBusy(false);
-            }
-          }}
-        >
-          <p className="small">Enter the 6-digit PIN to view this private list.</p>
-          {error && (
-            <div className="error-box" role="alert">
-              {error}
-            </div>
-          )}
-          <input
-            type="password"
-            inputMode="numeric"
-            maxLength={6}
-            className="text-input pin-input"
-            aria-label="Private list PIN"
-            placeholder="••••••"
-            value={pin}
-            onChange={(e) => setPin(e.target.value)}
-            data-testid="private-pin-input"
-            required
-          />
-          <button
-            type="submit"
-            className="btn primary full"
-            disabled={busy || pin.length < 6}
-            data-testid="private-unlock-submit"
-          >
-            {busy ? 'Unlocking…' : 'Unlock list'}
-          </button>
-        </form>
-      )}
-    </Modal>
-  );
-}
-
-// --- 8. Offline Conflict Resolution Modal (UX-06) ---
+// --- 7. Offline Conflict Resolution Modal (UX-06) ---
 export function ConflictModal({
   op,
   itemName,

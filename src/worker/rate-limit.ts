@@ -1,4 +1,4 @@
-import { hmacSha256Hex } from './crypto.js';
+import { deriveInternalSigningKey, hmacSha256Hex } from './crypto.js';
 import type { AppContext } from './http.js';
 import { getClientSourceKey } from './http.js';
 
@@ -16,13 +16,13 @@ export interface RateLimitCheck {
 }
 
 async function computeBuckets(
-  pepper: string,
+  key: string,
   purpose: string,
   targetId: string,
   sourceIp: string,
 ): Promise<{ sourceBucket: string; globalBucket: string }> {
-  const sourceHash = await hmacSha256Hex(pepper, `rl-src|${purpose}|${targetId}|${sourceIp}`);
-  const globalHash = await hmacSha256Hex(pepper, `rl-glb|${purpose}|${targetId}`);
+  const sourceHash = await hmacSha256Hex(key, `rl-src|${purpose}|${targetId}|${sourceIp}`);
+  const globalHash = await hmacSha256Hex(key, `rl-glb|${purpose}|${targetId}`);
   return {
     sourceBucket: `s:${sourceHash.slice(0, 32)}`,
     globalBucket: `g:${globalHash.slice(0, 32)}`,
@@ -39,8 +39,9 @@ export async function checkRateLimit(
 ): Promise<RateLimitCheck> {
   const now = c.get('now');
   const sourceIp = getClientSourceKey(c);
+  const signingKey = await deriveInternalSigningKey(c.env.ACCESS_PASSCODE);
   const { sourceBucket, globalBucket } = await computeBuckets(
-    c.env.SERVER_PEPPER,
+    signingKey,
     purpose,
     targetId,
     sourceIp,

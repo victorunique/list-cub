@@ -136,8 +136,8 @@ export function validateTransferDocument(
     if (typeof rawList.name !== 'string' || rawList.name.trim().length === 0 || rawList.name.trim().length > 120) {
       return { ok: false, error: `List #${i + 1} has an invalid name.` };
     }
-    if (typeof rawList.private !== 'boolean') {
-      return { ok: false, error: `List #${i + 1} must specify private as a boolean.` };
+    if (rawList.private !== undefined && typeof rawList.private !== 'boolean') {
+      return { ok: false, error: `List #${i + 1} private must be a boolean if provided.` };
     }
     if (rawList.retentionDays !== null && (typeof rawList.retentionDays !== 'number' || !validateRetentionDays(rawList.retentionDays))) {
       return { ok: false, error: `List #${i + 1} has an invalid retentionDays value.` };
@@ -235,7 +235,7 @@ export function validateTransferDocument(
 
     const cleanList: TransferListV1 = {
       name: rawList.name.trim(),
-      private: rawList.private,
+      private: false,
       retentionDays: rawList.retentionDays as number | null,
       modifiedAt: new Date(modifiedAtSec * 1000).toISOString(),
       items: cleanItems,
