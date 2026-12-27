@@ -1,0 +1,41 @@
+@font-face {
+  font-family: Nunito;
+  src: url('/fonts/Nunito_400Regular.ttf') format('truetype');
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: Nunito;
+  src: url('/fonts/Nunito_700Bold.ttf') format('truetype');
+  font-weight: 700;
+  font-display: swap;
+}
+
+:root {
+  color-scheme: only light;
+  --paper: #FBF9F2;
+  --surface: #FFFFFF;
+  --ink: #153E33;
+  --muted: #52695F;
+  --green: #096449;
+  --deep: #064E3A;
+  --mint: #DDF1E3;
+  --soft: #EFF5ED;
+  --honey: #FFCB58;
+  --butter: #FFF0CB;
+  --amber: #854503;
+  --danger: #A03529;
+  --blush: #FCE9E1;
+  --line: #DFE6DE;
+  --edge: #758E81;
+  --focus: #2262A1;
+  --radius-sm: 12px;
+  --radius-md: 18px;
+  --radius-lg: 24px;
+  --shadow: 0 12px 40px #173a2a12;
+  --touch: 44px;
+  --body: Nunito, ui-rounded, 'Avenir Next', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --digit: tabular-nums;
+  --fast: 140ms;
+  --gutter: clamp(16px, 4vw, 48px);
+}
