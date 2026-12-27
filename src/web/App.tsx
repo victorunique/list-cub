@@ -469,7 +469,7 @@ export function App() {
           await openList(candidate.id, { partition: data.cachePartition });
         }
       }
-    } catch {
+    } catch (err) {
       // Offline startup fallback for ordinary lists
       if (!navigator.onLine) {
         const part = await getMetaValue<string>('activePartition').catch(() => null);
@@ -499,9 +499,18 @@ export function App() {
             return;
           }
         }
+        setPhase('locked');
+        setUnlockMessage('Connect to the internet to unlock ListCub.');
+        return;
       }
+
+      // Online error (e.g. Worker secrets or D1 binding not yet configured)
       setPhase('locked');
-      setUnlockMessage('Connect to the internet to unlock ListCub.');
+      setUnlockMessage(
+        err instanceof ApiClientError
+          ? err.message
+          : 'Could not reach the ListCub server. Check your Worker Secrets (SERVER_PEPPER) and D1 binding.',
+      );
     }
   }, [fetchDirectory, openList, replayOfflineQueue]);
 

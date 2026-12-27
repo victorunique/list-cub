@@ -55,6 +55,19 @@ function getPbkdf2Iterations(env: Env): number {
  * Never returns list data. Returns initialisation status, auth status, and CSRF token.
  */
 authRoutes.get('/bootstrap', async (c) => {
+  if (!c.env.DB) {
+    return apiError(c, 503, ErrorCode.TEMPORARILY_UNAVAILABLE, {
+      details: { message: 'D1 database binding "DB" is not configured on this Worker.' },
+    });
+  }
+  if (!c.env.SERVER_PEPPER || c.env.SERVER_PEPPER.trim().length < 16) {
+    return apiError(c, 503, ErrorCode.TEMPORARILY_UNAVAILABLE, {
+      details: {
+        message:
+          'Worker Secret "SERVER_PEPPER" is missing. Add SERVER_PEPPER, SETUP_TOKEN_HASH, and SETUP_TOKEN_EXPIRES_AT under Worker Settings → Variables and Secrets.',
+      },
+    });
+  }
   const now = c.get('now');
   const inst = await c.env.DB.prepare(
     'SELECT id, auth_epoch, public_rev, default_days, cache_partition FROM instance WHERE id = 1',

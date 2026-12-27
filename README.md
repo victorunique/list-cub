@@ -29,19 +29,29 @@ Push this repository to your own GitHub account. Never commit real passcodes, fa
 In the Cloudflare Dashboard (**Storage & Databases → D1 SQL Database**):
 
 1. Create a new database named `listcub-db`.
-2. Copy its **Database ID** and update `database_id` in `wrangler.jsonc` (or override the binding in the Cloudflare Dashboard).
+2. Copy its **Database ID** (UUID). You do **not** need to commit this ID into GitHub.
 
 ### 3. Connect GitHub via Cloudflare Workers Builds
 
 In **Workers & Pages → Create → Workers → Connect to Git**:
 
-- **Repository**: select your `list-cub` repository (`main` branch).
-- **Build command**: `pnpm install --frozen-lockfile && pnpm run build`
-- **Deploy command**: `npx wrangler d1 migrations apply DB --remote && npx wrangler deploy`
-- **D1 Binding**: ensure binding name `DB` points to `listcub-db`.
-- **Cron Trigger**: `*/15 * * * *` (configured in `wrangler.jsonc`).
+1. **Repository**: select your `list-cub` repository (`main` branch).
+2. Under **Settings → Build → Variables and secrets** (build-time secrets, not runtime secrets), add:
+   - **Type**: `Secret`
+   - **Variable name**: `D1_DATABASE_ID`
+   - **Value**: paste the `listcub-db` Database ID copied in Step 2.
+3. Under **Settings → Build → Build configuration**, configure:
+   - **Build command**:
+     ```bash
+     pnpm install --frozen-lockfile && pnpm run build
+     ```
+   - **Deploy command** (injects `$D1_DATABASE_ID` only inside the ephemeral build container without modifying GitHub, applies D1 migrations, and deploys):
+     ```bash
+     sed -i "s/REPLACE_WITH_YOUR_D1_DATABASE_ID/$D1_DATABASE_ID/g" wrangler.jsonc && npx wrangler d1 migrations apply DB --remote && npx wrangler deploy
+     ```
+   - **Cron Trigger**: `*/15 * * * *` (configured in `wrangler.jsonc`).
 
-### 4. Generate & Configure One-Time Setup Secrets
+### 4. Generate & Configure Runtime Worker Secrets (Required Before First Setup)
 
 Run the helper locally to generate your server pepper and one-time setup token:
 
@@ -49,9 +59,9 @@ Run the helper locally to generate your server pepper and one-time setup token:
 pnpm run setup:secrets
 ```
 
-In Cloudflare Dashboard (**Workers & Pages → listcub → Settings → Variables and Secrets**), add these **Secrets**:
+In Cloudflare Dashboard (**Workers & Pages → listcub → Settings → Variables and Secrets** — *Runtime* secrets), add these **Secrets**:
 
-- `SERVER_PEPPER` — 32-byte random secret (keep a secure backup separate from D1; losing it invalidates stored credential verifiers).
+- `SERVER_PEPPER` — 32-byte random secret (required for the app to start; keep a secure backup separate from D1, as losing it invalidates stored credential verifiers).
 - `SETUP_TOKEN_HASH` — SHA-256 hex digest of the one-time setup token.
 - `SETUP_TOKEN_EXPIRES_AT` — UTC epoch seconds (default 30 minutes from generation).
 
