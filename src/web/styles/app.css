@@ -643,6 +643,89 @@ button.danger-btn:not(:disabled):hover {
   gap: 12px;
 }
 
+.unit-combobox {
+  display: flex;
+  align-items: center;
+  border: 1px solid var(--edge);
+  border-radius: 12px;
+  background: var(--surface);
+  min-height: 48px;
+  overflow: hidden;
+}
+
+.unit-combobox:focus-within {
+  border-color: var(--green);
+  box-shadow: 0 0 0 2px var(--mint);
+}
+
+.unit-combobox input {
+  border: 0 !important;
+  outline: none !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+  min-height: 46px !important;
+  padding: 10px 4px 10px 13px !important;
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+}
+
+.unit-combobox-toggle {
+  min-width: 44px;
+  min-height: 46px;
+  border-radius: 0 11px 11px 0;
+  color: var(--ink);
+  border-left: 1px solid var(--line);
+  background: var(--soft);
+  flex-shrink: 0;
+}
+
+.unit-combobox-toggle:hover {
+  background: var(--mint) !important;
+}
+
+.unit-combobox-toggle svg {
+  transition: transform var(--fast) ease;
+}
+
+.unit-combobox-toggle.open svg {
+  transform: rotate(180deg);
+}
+
+.unit-picker-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px;
+  border-radius: 14px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+}
+
+.unit-chip {
+  min-height: 40px;
+  min-width: 48px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 14px;
+  font-weight: 700;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+}
+
+.unit-chip.selected {
+  background: var(--green);
+  color: #ffffff;
+  border-color: var(--green);
+}
+
+.unit-chip.clear-chip {
+  color: var(--danger);
+  background: var(--blush);
+  border-color: transparent;
+}
+
 .pale-box {
   border-radius: 16px;
   background: var(--soft);

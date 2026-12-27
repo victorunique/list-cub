@@ -119,12 +119,26 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
       await page.getByTestId('sync-status-btn').waitFor({ state: 'visible', timeout: 15_000 });
     }
 
-    // 8. Mobile: offline shopping & automatic reconnect sync
+    // 8. Mobile: Unit preset picker in EditItemModal + offline shopping & automatic reconnect sync
     if (testInfo.project.name === 'mobile') {
+      const beefRow = page.locator('[data-testid^="item-row-"]', { hasText: 'beef' });
+      await beefRow.locator('[data-testid^="edit-trigger-"]').click();
+      await page.getByTestId('edit-item-modal').waitFor({ state: 'visible' });
+      await expect(page.getByTestId('unit-picker-toggle')).toBeVisible();
+      await page.getByTestId('unit-picker-toggle').click();
+      await expect(page.getByTestId('unit-picker-grid')).toBeVisible();
+      const overflowWithUnitPicker = await page.evaluate(
+        () => document.documentElement.scrollWidth > window.innerWidth + 1,
+      );
+      expect(overflowWithUnitPicker).toBe(false);
+      await page.getByTestId('unit-picker-grid').getByRole('option', { name: 'pack', exact: true }).click();
+      await expect(page.getByTestId('edit-item-unit')).toHaveValue('pack');
+      await page.getByTestId('edit-item-modal').getByRole('button', { name: 'Save changes' }).click();
+      await expect(beefRow).toContainText('pack');
+
       await page.context().setOffline(true);
       await page.getByTestId('offline-banner').waitFor({ state: 'visible' });
 
-      const beefRow = page.locator('[data-testid^="item-row-"]', { hasText: 'beef' });
       await beefRow.locator('[data-testid^="tick-"]').click();
       await expect(page.getByTestId('sync-status-btn')).toContainText('Offline');
 

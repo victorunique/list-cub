@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowDown, ArrowUp, Camera, Minus, Plus, Trash2 } from 'lucide-react';
+import { ArrowDown, ArrowUp, Camera, ChevronDown, Minus, Plus, Trash2 } from 'lucide-react';
 import type { FinishPreviewDto, ItemDto, ListSnapshotDto } from '@contracts/index';
 import {
   PRESET_RETENTION_DAYS,
@@ -292,6 +292,7 @@ export function EditItemModal({
   const [note, setNote] = useState('');
   const [quantity, setQuantity] = useState('');
   const [unit, setUnit] = useState('');
+  const [unitPickerOpen, setUnitPickerOpen] = useState(false);
   const [needsAdjust, setNeedsAdjust] = useState(false);
   const [adjustedBought, setAdjustedBought] = useState('0');
   const [adjustedChecked, setAdjustedChecked] = useState(false);
@@ -305,6 +306,7 @@ export function EditItemModal({
       setNote(item.note ?? '');
       setQuantity(item.quantity ?? '');
       setUnit(item.unit ?? '');
+      setUnitPickerOpen(false);
       setNeedsAdjust(false);
       setAdjustedBought(item.bought ?? '0');
       setAdjustedChecked(item.checked);
@@ -386,23 +388,65 @@ export function EditItemModal({
               data-testid="edit-item-quantity"
             />
           </label>
-          <label className="field">
-            Unit
-            <input
-              type="text"
-              list="unit-presets"
-              value={unit}
-              onChange={(e) => setUnit(e.target.value)}
-              placeholder="e.g. bottle, kg"
-              data-testid="edit-item-unit"
-            />
-            <datalist id="unit-presets">
-              {PRESET_UNITS.map((u) => (
-                <option key={u} value={u} />
-              ))}
-            </datalist>
-          </label>
+          <div className="field">
+            <label htmlFor="edit-item-unit-input">Unit</label>
+            <div className="unit-combobox">
+              <input
+                id="edit-item-unit-input"
+                type="text"
+                value={unit}
+                onChange={(e) => setUnit(e.target.value)}
+                placeholder="e.g. bottle, kg"
+                data-testid="edit-item-unit"
+              />
+              <button
+                type="button"
+                className={`unit-combobox-toggle${unitPickerOpen ? ' open' : ''}`}
+                aria-label="Choose preset unit"
+                aria-expanded={unitPickerOpen}
+                data-testid="unit-picker-toggle"
+                onClick={() => setUnitPickerOpen((v) => !v)}
+              >
+                <ChevronDown size={20} />
+              </button>
+            </div>
+          </div>
         </div>
+
+        {unitPickerOpen && (
+          <div className="unit-picker-grid" role="listbox" aria-label="Preset units" data-testid="unit-picker-grid">
+            {PRESET_UNITS.map((u) => {
+              const selected = unit.trim().toLowerCase() === u.toLowerCase();
+              return (
+                <button
+                  key={u}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  className={`unit-chip${selected ? ' selected' : ''}`}
+                  onClick={() => {
+                    setUnit(u);
+                    setUnitPickerOpen(false);
+                  }}
+                >
+                  {u}
+                </button>
+              );
+            })}
+            {unit.trim() !== '' && (
+              <button
+                type="button"
+                className="unit-chip clear-chip"
+                onClick={() => {
+                  setUnit('');
+                  setUnitPickerOpen(false);
+                }}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        )}
 
         <label className="field">
           Note
