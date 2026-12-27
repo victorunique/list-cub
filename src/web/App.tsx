@@ -221,6 +221,21 @@ export function App() {
     return data.lists;
   }, []);
 
+  /**
+   * Fetch a fresh pre-session CSRF token and current loginThrottle whenever
+   * transitioning from signed-in -> locked (Sign out, Lock app, Revoke all, or 401).
+   */
+  const refreshPreSessionState = useCallback(async () => {
+    if (!navigator.onLine) return;
+    try {
+      const { data } = await api.request<BootstrapResponse>('/api/v1/bootstrap');
+      api.setCsrfToken(data.csrfToken);
+      setLoginThrottle(data.loginThrottle);
+    } catch {
+      // ignore if offline
+    }
+  }, []);
+
   const openList = useCallback(
     async (listId: string, options: { partition?: string } = {}) => {
       const part = options.partition ?? cachePartition;
@@ -260,6 +275,7 @@ export function App() {
         if (err instanceof ApiClientError && err.status === 401) {
           await clearAllOfflineData().catch(() => undefined);
           revokeAllPhotos();
+          await refreshPreSessionState();
           setPhase('locked');
           setUnlockMessage('Your session ended. Please unlock ListCub again.');
           return;
@@ -280,7 +296,7 @@ export function App() {
         setListUnavailableMsg('Couldn’t load this list.');
       }
     },
-    [cachePartition, revokeAllPhotos],
+    [cachePartition, refreshPreSessionState, revokeAllPhotos],
   );
 
   // Replay queued offline progress ops upon reconnect
@@ -351,6 +367,7 @@ export function App() {
         if (err instanceof ApiClientError && err.status === 401) {
           await clearAllOfflineData().catch(() => undefined);
           setQueuedOps([]);
+          await refreshPreSessionState();
           setPhase('locked');
           setUnlockMessage('Your session ended. Please unlock ListCub again.');
           return;
@@ -368,7 +385,7 @@ export function App() {
     setQueuedOps(remaining);
     const firstConflict = remaining.find((o) => o.state === 'conflict') ?? null;
     if (firstConflict) setActiveConflict(firstConflict);
-  }, []);
+  }, [refreshPreSessionState]);
 
   // Bootstrap application
   const bootstrap = useCallback(async () => {
@@ -438,21 +455,6 @@ export function App() {
     }
   }, [fetchDirectory, openList, replayOfflineQueue]);
 
-  /**
-   * Fetch a fresh pre-session CSRF token and current loginThrottle whenever
-   * transitioning from signed-in -> locked (Sign out, Lock app, Revoke all, or 401).
-   */
-  const refreshPreSessionState = useCallback(async () => {
-    if (!navigator.onLine) return;
-    try {
-      const { data } = await api.request<BootstrapResponse>('/api/v1/bootstrap');
-      api.setCsrfToken(data.csrfToken);
-      setLoginThrottle(data.loginThrottle);
-    } catch {
-      // ignore if offline
-    }
-  }, []);
-
   useEffect(() => {
     bootstrap();
   }, []);
@@ -484,6 +486,7 @@ export function App() {
       if (err instanceof ApiClientError && err.status === 401) {
         await clearAllOfflineData().catch(() => undefined);
         revokeAllPhotos();
+        await refreshPreSessionState();
         setPhase('locked');
         setUnlockMessage('Your session ended. Please unlock ListCub again.');
         return;
@@ -493,7 +496,7 @@ export function App() {
     } finally {
       syncInFlightRef.current = false;
     }
-  }, [activeListId, cachePartition, fetchDirectory, openList, phase, replayOfflineQueue, revokeAllPhotos]);
+  }, [activeListId, cachePartition, fetchDirectory, openList, phase, refreshPreSessionState, replayOfflineQueue, revokeAllPhotos]);
 
   useEffect(() => {
     if (phase !== 'ready') return;
@@ -516,7 +519,11 @@ export function App() {
   useEffect(() => {
     const onOnline = () => {
       setOnline(true);
-      runSyncCheck();
+      if (phase === 'locked') {
+        void refreshPreSessionState();
+      } else {
+        runSyncCheck();
+      }
     };
     const onOffline = () => {
       setOnline(false);
@@ -526,7 +533,11 @@ export function App() {
         wakeLockRef.current.release();
       } else {
         if (wakeLockEnabled) wakeLockRef.current.acquire();
-        runSyncCheck();
+        if (phase === 'locked') {
+          void refreshPreSessionState();
+        } else {
+          runSyncCheck();
+        }
       }
     };
     const onPageHide = () => {
@@ -534,7 +545,11 @@ export function App() {
     };
     const onPageShow = (e: PageTransitionEvent) => {
       if (e.persisted) {
-        runSyncCheck();
+        if (phase === 'locked') {
+          void refreshPreSessionState();
+        } else {
+          runSyncCheck();
+        }
       }
     };
 
@@ -551,7 +566,7 @@ export function App() {
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('pageshow', onPageShow);
     };
-  }, [runSyncCheck, wakeLockEnabled]);
+  }, [phase, refreshPreSessionState, runSyncCheck, wakeLockEnabled]);
 
   const showUndoToast = useCallback((state: UndoState) => {
     setUndo(state);

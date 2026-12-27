@@ -106,7 +106,8 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
     await expect(page.getByTestId('to-buy-group')).not.toContainText('eggs');
     await expect(page.getByTestId('to-buy-group')).not.toContainText('Bread');
 
-    // 7. Desktop: verify simplified single-role Settings, Sign out -> immediate Sign in without reload
+    // 7. Desktop: verify simplified single-role Settings, Sign out -> immediate Sign in without reload,
+    //    and automatic 403 stale-CSRF recovery (simulating ACCESS_PASSCODE rotation in an iOS PWA)
     if (testInfo.project.name === 'desktop') {
       await page.getByTestId('settings-btn').click();
       await page.getByTestId('settings-modal').waitFor({ state: 'visible' });
@@ -114,9 +115,28 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
       await expect(page.getByTestId('import-lists-btn')).toBeVisible();
       await page.getByTestId('sign-out-btn').click();
       await page.getByTestId('unlock-passcode-input').waitFor({ state: 'visible' });
+
+      // Simulate ACCESS_PASSCODE rotation while sitting on UnlockScreen: first POST returns 403 stale CSRF,
+      // UnlockScreen must silently refresh /api/v1/bootstrap and retry without requiring a page reload.
+      let interceptedOnce = false;
+      await page.route('**/api/v1/auth/session', async (route) => {
+        if (!interceptedOnce && route.request().method() === 'POST') {
+          interceptedOnce = true;
+          await route.fulfill({
+            status: 403,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: { code: 'NOT_AUTHORISED' } }),
+          });
+          return;
+        }
+        await route.continue();
+      });
+
       await page.getByTestId('unlock-passcode-input').fill(FAMILY_PASS);
       await page.getByTestId('unlock-submit-btn').click();
       await page.getByTestId('sync-status-btn').waitFor({ state: 'visible', timeout: 15_000 });
+      expect(interceptedOnce).toBe(true);
+      await page.unroute('**/api/v1/auth/session');
     }
 
     // 8. Mobile: Unit preset picker in EditItemModal + offline shopping & automatic reconnect sync

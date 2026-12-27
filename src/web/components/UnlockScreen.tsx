@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ErrorCode, type LoginThrottleStatus } from '@contracts/index';
+import { ErrorCode, type BootstrapResponse, type LoginThrottleStatus } from '@contracts/index';
 import { api, ApiClientError } from '../lib/api.js';
 
 interface UnlockScreenProps {
@@ -62,25 +62,50 @@ export function UnlockScreen({ message, initialThrottle, onUnlocked }: UnlockScr
 
   const isLockedOut = countdownSec > 0;
 
+  async function submitPasscode() {
+    return api.request<{
+      csrfToken: string;
+      cachePartition: string;
+      sessionExpiresAt: number;
+      defaultRetentionDays: number | null;
+    }>('/api/v1/auth/session', {
+      method: 'POST',
+      body: { passcode },
+    });
+  }
+
   async function handleUnlock(e: React.FormEvent) {
     e.preventDefault();
     if (!passcode || isLockedOut) return;
     setError('');
     setSubmitting(true);
     try {
-      const { data } = await api.request<{
-        csrfToken: string;
-        cachePartition: string;
-        sessionExpiresAt: number;
-        defaultRetentionDays: number | null;
-      }>('/api/v1/auth/session', {
-        method: 'POST',
-        body: { passcode },
-      });
+      let res;
+      try {
+        res = await submitPasscode();
+      } catch (firstErr) {
+        // If ACCESS_PASSCODE was rotated or the PWA sat idle past the CSRF TTL,
+        // the pre-session CSRF token is rejected with 403 (wrong passcode returns 401).
+        // Refresh /api/v1/bootstrap silently and retry once without requiring a page reload.
+        if (firstErr instanceof ApiClientError && firstErr.status === 403) {
+          const { data: boot } = await api.request<BootstrapResponse>('/api/v1/bootstrap');
+          api.setCsrfToken(boot.csrfToken);
+          if (boot.loginThrottle && boot.loginThrottle.retryAfter > 0) {
+            setCountdownSec(boot.loginThrottle.retryAfter);
+            setRemainingAttempts(0);
+            setPasscode('');
+            setError('');
+            return;
+          }
+          res = await submitPasscode();
+        } else {
+          throw firstErr;
+        }
+      }
       setPasscode('');
       setRemainingAttempts(null);
       setCountdownSec(0);
-      onUnlocked(data);
+      onUnlocked(res.data);
     } catch (err) {
       if (err instanceof ApiClientError) {
         const rem =
