@@ -8,9 +8,9 @@ import {
   updateProgressSchema,
 } from '../../contracts/index.js';
 import {
-  UNTITLED_ITEM_NAME,
   computeExpiresAt,
   formatMilli,
+  formatUntitledItemName,
   parseQuantityToMilli,
   validateBoughtMilli,
 } from '../../domain/index.js';
@@ -313,7 +313,9 @@ itemsRoutes.post('/lists/:id/items/photo', async (c) => {
 
   const rawName = String(formData.get('name') ?? '').trim();
   const isUntitled = rawName.length === 0;
-  const itemName = isUntitled ? UNTITLED_ITEM_NAME : rawName.slice(0, 200);
+  const itemName = isUntitled
+    ? formatUntitledItemName(new Date(c.get('now') * 1000))
+    : rawName.slice(0, 200);
   const rawNote = formData.get('note') ? String(formData.get('note')).slice(0, 500) : null;
   const rawUnit = formData.get('unit') ? String(formData.get('unit')).trim().slice(0, 40) || null : null;
   const rawQty = formData.get('quantity') ? String(formData.get('quantity')).trim() : '';
@@ -992,7 +994,9 @@ itemsRoutes.post('/lists/:id/items/audio', async (c) => {
   );
   const rawName = String(formData.get('name') ?? '').trim();
   const isUntitled = rawName.length === 0;
-  const itemName = isUntitled ? UNTITLED_ITEM_NAME : rawName.slice(0, 200);
+  const itemName = isUntitled
+    ? formatUntitledItemName(new Date(c.get('now') * 1000))
+    : rawName.slice(0, 200);
   const rawNote = formData.get('note') ? String(formData.get('note')).slice(0, 500) : null;
   const rawUnit = formData.get('unit') ? String(formData.get('unit')).trim().slice(0, 40) || null : null;
   const rawQty = formData.get('quantity') ? String(formData.get('quantity')).trim() : '';

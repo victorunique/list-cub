@@ -2,6 +2,34 @@ import { formatMilli, parseQuantityToMilli } from './quantity.js';
 
 export const UNTITLED_ITEM_NAME = 'Untitled item';
 
+const SHORT_MONTHS = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+] as const;
+
+/**
+ * Format default title for unnamed photo/audio items using 24-hour time + short date,
+ * e.g. "09:05:12 (Jan 3)" or "22:43:45 (Dec 29)".
+ */
+export function formatUntitledItemName(date: Date = new Date()): string {
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  const ss = String(date.getSeconds()).padStart(2, '0');
+  const mon = SHORT_MONTHS[date.getMonth()]!;
+  const day = date.getDate();
+  return `${hh}:${mm}:${ss} (${mon} ${day})`;
+}
+
 export const PRESET_UNITS = [
   'pcs',
   'g',
@@ -192,11 +220,11 @@ export function parseBatchInput(raw: string): ParsedDraftItem[] {
 /**
  * Normalize an item name for duplicate comparison:
  * trim leading/trailing whitespace and lowercase ASCII letters only.
- * Returns null for photo-only placeholder ("Untitled item") when `isUntitled` is true.
+ * Returns null for untitled photo/audio placeholder items when `isUntitled` is true.
  */
 export function normalizeDuplicateKey(name: string, isUntitled = false): string | null {
   const trimmed = name.trim();
-  if (!trimmed || (isUntitled && trimmed === UNTITLED_ITEM_NAME)) {
+  if (!trimmed || isUntitled) {
     return null;
   }
   return trimmed.replace(/[A-Z]/g, (ch) => ch.toLowerCase());

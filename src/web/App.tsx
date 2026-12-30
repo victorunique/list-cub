@@ -28,10 +28,10 @@ import type {
   LoginThrottleStatus,
 } from '@contracts/index';
 import {
-  UNTITLED_ITEM_NAME,
   computeListProgress,
   deriveItemStatus,
   formatMilli,
+  formatUntitledItemName,
   hasBatchDelimiter,
   isExpired,
   isItemPurchased,
@@ -1703,7 +1703,7 @@ export function App() {
                         const newItem: ItemDto = {
                           id: itemId,
                           listId: activeList.id,
-                          name: isUntitled ? UNTITLED_ITEM_NAME : rawName.slice(0, 200),
+                          name: isUntitled ? formatUntitledItemName() : rawName.slice(0, 200),
                           isUntitled,
                           note: null,
                           unit: null,
@@ -1780,7 +1780,7 @@ export function App() {
                               const newItem: ItemDto = {
                                 id: itemId,
                                 listId: activeList.id,
-                                name: isUntitled ? UNTITLED_ITEM_NAME : rawName.slice(0, 200),
+                                name: isUntitled ? formatUntitledItemName() : rawName.slice(0, 200),
                                 isUntitled,
                                 note: null,
                                 unit: null,
@@ -2012,7 +2012,7 @@ export function App() {
             i.id === editItem.id
               ? {
                   ...i,
-                  name: nextIsUntitled ? UNTITLED_ITEM_NAME : payload.name,
+                  name: nextIsUntitled ? editItem.name : payload.name,
                   isUntitled: nextIsUntitled,
                   note: payload.note,
                   quantity: nextQty,

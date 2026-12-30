@@ -333,7 +333,8 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
       await expect(page.getByTestId('recording-bar')).toContainText('/ 1:00');
       await page.getByTestId('stop-record-btn').click();
 
-      const voiceRow = page.locator('[data-testid^="item-row-"]', { hasText: 'Untitled item' });
+      const timestampRe = /\d{2}:\d{2}:\d{2} \([A-Z][a-z]{2} \d{1,2}\)/;
+      const voiceRow = page.locator('[data-testid^="item-row-"]', { hasText: timestampRe });
       await expect(voiceRow).toBeVisible();
       const playBtn = voiceRow.locator('[data-testid^="audio-play-btn-"]');
       await expect(playBtn).toBeVisible();
@@ -347,7 +348,7 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
       await triggerManualSync(page);
       await page.reload();
       await page.getByTestId('sync-status-btn').waitFor({ state: 'visible', timeout: 15_000 });
-      await expect(page.locator('[data-testid^="item-row-"]', { hasText: 'Untitled item' })).toBeVisible();
+      await expect(page.locator('[data-testid^="item-row-"]', { hasText: timestampRe })).toBeVisible();
     }
   });
 

@@ -413,7 +413,7 @@ export function EditItemModal({
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder={item.hasPhoto ? 'Untitled item' : 'e.g. Whole milk'}
+            placeholder={item.hasPhoto || item.hasAudio ? item.name : 'e.g. Whole milk'}
             data-testid="edit-item-name"
           />
         </label>

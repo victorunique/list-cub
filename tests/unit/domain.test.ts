@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   parseQuantityToMilli,
   formatMilli,
+  formatUntitledItemName,
   remainingMilli,
   deriveItemStatus,
   computeListProgress,
@@ -75,10 +76,13 @@ describe('Domain: batch splitting and English quantity/unit extraction (FR-ITEM-
     ]);
   });
 
-  it('normalizes duplicate keys and skips untitled photo placeholders', () => {
+  it('formats untitled media item default titles as HH:MM:SS (Mon D) and skips them in duplicate detection', () => {
+    expect(formatUntitledItemName(new Date(2026, 0, 3, 9, 5, 4))).toBe('09:05:04 (Jan 3)');
+    expect(formatUntitledItemName(new Date(2026, 11, 22, 22, 43, 59))).toBe('22:43:59 (Dec 22)');
     expect(normalizeDuplicateKey('  Milk ')).toBe('milk');
     expect(normalizeDuplicateKey('MILK')).toBe('milk');
     expect(normalizeDuplicateKey('Untitled item', true)).toBeNull();
+    expect(normalizeDuplicateKey('22:43:59 (Dec 22)', true)).toBeNull();
     expect(normalizeDuplicateKey('Untitled item', false)).toBe('untitled item');
   });
 });
