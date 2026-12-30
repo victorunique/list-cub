@@ -133,11 +133,18 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
     if (testInfo.project.name === 'desktop') {
       // Simulate another device editing Yogurt -> "Greek Yogurt" on the server
       await page.evaluate(async () => {
-        const boot = await (await fetch('/api/v1/bootstrap')).json();
-        const dir = await (await fetch('/api/v1/lists')).json();
-        const targetList = dir.lists.find((l: any) => l.name.startsWith('Shop desktop'));
-        const snap = await (await fetch(`/api/v1/lists/${targetList.id}`)).json();
-        const yogurt = snap.items.find((i: any) => i.name === 'Yogurt');
+        const boot = (await (await fetch('/api/v1/bootstrap')).json()) as { csrfToken: string };
+        const dir = (await (await fetch('/api/v1/lists')).json()) as {
+          lists: Array<{ id: string; name: string }>;
+        };
+        const targetList = dir.lists.find((l) => l.name.startsWith('Shop desktop'));
+        if (!targetList) throw new Error('Desktop list not found');
+        const snap = (await (await fetch(`/api/v1/lists/${targetList.id}`)).json()) as {
+          revision: number;
+          items: Array<{ id: string; name: string }>;
+        };
+        const yogurt = snap.items.find((i) => i.name === 'Yogurt');
+        if (!yogurt) throw new Error('Yogurt item not found');
         await fetch(`/api/v1/lists/${targetList.id}/sync`, {
           method: 'POST',
           headers: {
