@@ -77,6 +77,27 @@ export const reorderItemsSchema = z.object({
 export const finishOrClearSchema = z.object({
   expectedRevision: z.number().int().min(1),
   round: z.number().int().min(1),
+  clearUnavailable: z.boolean().optional(),
+});
+
+export const syncItemPayloadSchema = z.object({
+  id: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/),
+  name: z.string().trim().min(1).max(200),
+  note: z.string().max(500).nullable().optional(),
+  quantity: z.string().max(32).nullable().optional(),
+  unit: z.string().trim().max(40).nullable().optional(),
+  bought: z.string().max(32).nullable().optional(),
+  checked: z.boolean().optional().default(false),
+  unavailable: z.boolean().optional().default(false),
+});
+
+export const syncListSchema = z.object({
+  expectedRevision: z.number().int().min(1),
+  creates: z.array(syncItemPayloadSchema).max(500).default([]),
+  updates: z.array(syncItemPayloadSchema).max(500).default([]),
+  deletes: z.array(z.string().min(1).max(64)).max(500).default([]),
+  order: z.array(z.string().min(1).max(64)).max(2000).optional(),
+  bumpRound: z.boolean().optional(),
 });
 
 export const deleteListSchema = z.object({
@@ -147,6 +168,7 @@ export interface FinishPreviewDto {
   round: number;
   removeCount: number;
   keepCount: number;
+  unavailableCount: number;
   hasChanges: boolean;
   partialRemainders: Array<{
     itemId: string;

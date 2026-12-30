@@ -79,7 +79,7 @@ describe('D1 Schema & Finish Shopping 5-statement transaction (TDD §4.2)', () =
         .bind(new Uint8Array([5, 6, 7, 8])),
     ]);
 
-    // Execute 5-statement Finish Shopping batch
+    // Execute updated Finish Shopping batch: clear non-unavailable items, keep unavailable items
     await d1.batch([
       d1
         .prepare(
@@ -94,24 +94,19 @@ describe('D1 Schema & Finish Shopping 5-statement transaction (TDD §4.2)', () =
                AND (l.expires_at IS NULL OR l.expires_at > ?7)
                AND EXISTS (
                  SELECT 1 FROM items AS i WHERE i.list_id = l.id
-                   AND (i.checked = 1 OR i.bought > 0 OR i.unavailable = 1)
                )
            ), ?7`,
         )
         .bind('req-1', 'hash-1', 'list-1', 'sess-1', 5, 1, now + 10),
       d1
-        .prepare(
-          `DELETE FROM items
-           WHERE list_id = ?1
-             AND ((target IS NULL AND checked = 1) OR (target IS NOT NULL AND bought = target))`,
-        )
+        .prepare('DELETE FROM items WHERE list_id = ?1 AND unavailable = 0')
         .bind('list-1'),
       d1
         .prepare(
           `UPDATE items
            SET target = CASE WHEN target IS NOT NULL THEN target - bought ELSE NULL END,
                bought = 0, unavailable = 0, revision = revision + 1
-           WHERE list_id = ?1 AND (bought > 0 OR unavailable = 1)`,
+           WHERE list_id = ?1 AND unavailable = 1`,
         )
         .bind('list-1'),
       d1
@@ -135,10 +130,9 @@ describe('D1 Schema & Finish Shopping 5-statement transaction (TDD §4.2)', () =
       .bind('list-1')
       .all();
 
+    // Only unavailable items (milk partial 2/3 -> 1 left, rice 2) remain; bought/untouched/partial-available cleared
     expect(remaining.results).toEqual([
       { id: 'milk', target: 1000, bought: 0, checked: 0, unavailable: 0 },
-      { id: 'beef', target: 700, bought: 0, checked: 0, unavailable: 0 },
-      { id: 'apples', target: null, bought: 0, checked: 0, unavailable: 0 },
       { id: 'rice', target: 2000, bought: 0, checked: 0, unavailable: 0 },
     ]);
 

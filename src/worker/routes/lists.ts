@@ -5,6 +5,7 @@ import {
   deleteListSchema,
   duplicateListSchema,
   finishOrClearSchema,
+  syncListSchema,
   updateListSchema,
   type FinishPreviewDto,
   type ItemDto,
@@ -16,7 +17,9 @@ import {
   computeExpiresAt,
   formatMilli,
   isExpired,
+  parseQuantityToMilli,
   remainingMilli,
+  validateBoughtMilli,
   validateRetentionDays,
 } from '../../domain/index.js';
 import { requireSession } from '../auth.js';
@@ -515,28 +518,23 @@ listsRoutes.get('/lists/:id/finish-preview', async (c) => {
 
   let removeCount = 0;
   let keepCount = 0;
-  let hasChanges = false;
+  let unavailableCount = 0;
   const partialRemainders: FinishPreviewDto['partialRemainders'] = [];
 
   for (const item of itemsRes.results) {
-    const purchased =
-      item.target === null ? item.checked === 1 : item.bought >= item.target;
-    if (purchased) {
-      removeCount += 1;
-      hasChanges = true;
-    } else {
+    if (item.unavailable === 1) {
+      unavailableCount += 1;
       keepCount += 1;
-      if (item.target !== null && item.bought > 0) {
-        hasChanges = true;
+      if (item.target !== null && item.bought > 0 && item.bought < item.target) {
         partialRemainders.push({
           itemId: item.id,
           name: item.name,
           remaining: formatMilli(remainingMilli(item.target, item.bought)),
           unit: item.unit,
         });
-      } else if (item.unavailable === 1) {
-        hasChanges = true;
       }
+    } else {
+      removeCount += 1;
     }
   }
 
@@ -546,7 +544,8 @@ listsRoutes.get('/lists/:id/finish-preview', async (c) => {
     round: access.list.round,
     removeCount,
     keepCount,
-    hasChanges,
+    unavailableCount,
+    hasChanges: itemsRes.results.length > 0,
     partialRemainders,
   };
   return c.json(preview);
@@ -554,7 +553,10 @@ listsRoutes.get('/lists/:id/finish-preview', async (c) => {
 
 /**
  * POST /api/v1/lists/:id/finish
- * Executes 5-statement atomic D1 batch with Idempotency-Key receipt.
+ * Executes atomic D1 batch with Idempotency-Key receipt.
+ * Default: clears all non-unavailable items (marking remaining items as bought)
+ * and keeps unavailable items (resetting unavailable=0 and carrying over partial remainder).
+ * When clearUnavailable=true: clears all items in the list.
  */
 listsRoutes.post('/lists/:id/finish', async (c) => {
   const auth = await requireSession(c, { requireCsrf: true });
@@ -589,10 +591,10 @@ listsRoutes.post('/lists/:id/finish', async (c) => {
   }
 
   const now = c.get('now');
-  const { expectedRevision, round } = parsed.data;
+  const { expectedRevision, round, clearUnavailable = false } = parsed.data;
 
   try {
-    await c.env.DB.batch([
+    const batchStmts: D1PreparedStatement[] = [
       c.env.DB.prepare(
         `INSERT INTO receipts(request_id, request_hash, scope_id, accepted, committed_at)
          SELECT ?1, ?2, ?3, EXISTS (
@@ -605,7 +607,6 @@ listsRoutes.post('/lists/:id/finish', async (c) => {
              AND (l.expires_at IS NULL OR l.expires_at > ?7)
              AND EXISTS (
                SELECT 1 FROM items AS i WHERE i.list_id = l.id
-                 AND (i.checked = 1 OR i.bought > 0 OR i.unavailable = 1)
              )
          ), ?7`,
       ).bind(
@@ -617,17 +618,25 @@ listsRoutes.post('/lists/:id/finish', async (c) => {
         round,
         now,
       ),
-      c.env.DB.prepare(
-        `DELETE FROM items
-         WHERE list_id = ?1
-           AND ((target IS NULL AND checked = 1) OR (target IS NOT NULL AND bought = target))`,
-      ).bind(listId),
-      c.env.DB.prepare(
-        `UPDATE items
-         SET target = CASE WHEN target IS NOT NULL THEN target - bought ELSE NULL END,
-             bought = 0, unavailable = 0, revision = revision + 1
-         WHERE list_id = ?1 AND (bought > 0 OR unavailable = 1)`,
-      ).bind(listId),
+    ];
+
+    if (clearUnavailable) {
+      batchStmts.push(
+        c.env.DB.prepare('DELETE FROM items WHERE list_id = ?1').bind(listId),
+      );
+    } else {
+      batchStmts.push(
+        c.env.DB.prepare('DELETE FROM items WHERE list_id = ?1 AND unavailable = 0').bind(listId),
+        c.env.DB.prepare(
+          `UPDATE items
+           SET target = CASE WHEN target IS NOT NULL THEN target - bought ELSE NULL END,
+               bought = 0, unavailable = 0, revision = revision + 1
+           WHERE list_id = ?1 AND unavailable = 1`,
+        ).bind(listId),
+      );
+    }
+
+    batchStmts.push(
       c.env.DB.prepare(
         `UPDATE lists
          SET revision = revision + 1, round = round + 1, modified_at = ?2,
@@ -635,7 +644,9 @@ listsRoutes.post('/lists/:id/finish', async (c) => {
          WHERE id = ?1`,
       ).bind(listId, now),
       c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'),
-    ]);
+    );
+
+    await c.env.DB.batch(batchStmts);
   } catch {
     const afterReceipt = await c.env.DB.prepare(
       'SELECT request_hash, scope_id FROM receipts WHERE request_id = ?1',
@@ -664,4 +675,187 @@ listsRoutes.post('/lists/:id/finish', async (c) => {
   }
 
   return c.json({ committed: true, requestId: idempotencyKey });
+});
+
+/**
+ * Normalize and validate an item payload for atomic /sync creates & updates.
+ */
+function normalizeSyncItemFields(item: {
+  quantity?: string | null;
+  bought?: string | null;
+  checked?: boolean;
+  unavailable?: boolean;
+}): { ok: true; target: number | null; bought: number; checked: number; unavailable: number } | { ok: false } {
+  let target: number | null = null;
+  if (item.quantity !== undefined && item.quantity !== null && item.quantity.trim() !== '') {
+    const q = parseQuantityToMilli(item.quantity);
+    if (!q.ok) return { ok: false };
+    target = q.value;
+  }
+
+  let bought = 0;
+  let checked = 0;
+  if (target !== null) {
+    if (item.bought !== undefined && item.bought !== null && item.bought.trim() !== '') {
+      const b = parseQuantityToMilli(item.bought, { allowZero: true });
+      if (!b.ok || !validateBoughtMilli(b.value, target)) return { ok: false };
+      bought = b.value;
+    }
+    checked = 0;
+  } else {
+    bought = 0;
+    checked = item.checked ? 1 : 0;
+  }
+
+  const purchased = target === null ? checked === 1 : bought >= target;
+  const unavailable = purchased ? 0 : item.unavailable ? 1 : 0;
+  return { ok: true, target, bought, checked, unavailable };
+}
+
+/**
+ * POST /api/v1/lists/:id/sync
+ * Atomically applies a 3-way merged batch of creates, updates, deletes, and ordering.
+ * Guards against concurrent writes with expectedRevision (returns 409 ITEM_CHANGED so client re-merges).
+ */
+listsRoutes.post('/lists/:id/sync', async (c) => {
+  const auth = await requireSession(c, { requireCsrf: true });
+  if ('error' in auth) return auth.error;
+
+  const listId = c.req.param('id');
+  const access = await requireAccessibleList(c, listId);
+  if ('error' in access) return access.error;
+
+  const parsed = syncListSchema.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return apiError(c, 400, ErrorCode.INVALID_INPUT);
+
+  const { list } = access;
+  const data = parsed.data;
+  if (data.expectedRevision !== list.revision) {
+    return apiError(c, 409, ErrorCode.ITEM_CHANGED);
+  }
+
+  const maxPosRow = await c.env.DB.prepare(
+    'SELECT COALESCE(MAX(position), 0) AS mp FROM items WHERE list_id = ?1',
+  )
+    .bind(listId)
+    .first<{ mp: number }>();
+  let nextPos = (maxPosRow?.mp ?? 0) + 1000;
+
+  const stmts: D1PreparedStatement[] = [];
+
+  for (const deleteId of data.deletes) {
+    stmts.push(
+      c.env.DB.prepare('DELETE FROM items WHERE id = ?1 AND list_id = ?2').bind(deleteId, listId),
+    );
+  }
+
+  for (const item of data.creates) {
+    const norm = normalizeSyncItemFields(item);
+    if (!norm.ok) return apiError(c, 422, ErrorCode.INVALID_QUANTITY);
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO items (id, list_id, name, is_untitled, note, unit, target, bought, checked, unavailable, position, revision)
+         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
+         ON CONFLICT(id) DO NOTHING`,
+      ).bind(
+        item.id,
+        listId,
+        item.name,
+        item.note ?? null,
+        item.unit?.trim() || null,
+        norm.target,
+        norm.bought,
+        norm.checked,
+        norm.unavailable,
+        nextPos,
+      ),
+    );
+    nextPos += 1000;
+  }
+
+  for (const item of data.updates) {
+    const norm = normalizeSyncItemFields(item);
+    if (!norm.ok) return apiError(c, 422, ErrorCode.INVALID_QUANTITY);
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE items
+         SET name = ?1, is_untitled = 0, note = ?2, unit = ?3, target = ?4,
+             bought = ?5, checked = ?6, unavailable = ?7, revision = revision + 1
+         WHERE id = ?8 AND list_id = ?9`,
+      ).bind(
+        item.name,
+        item.note ?? null,
+        item.unit?.trim() || null,
+        norm.target,
+        norm.bought,
+        norm.checked,
+        norm.unavailable,
+        item.id,
+        listId,
+      ),
+    );
+  }
+
+  if (data.order && data.order.length > 0) {
+    data.order.forEach((id, idx) => {
+      stmts.push(
+        c.env.DB.prepare('UPDATE items SET position = ?1 WHERE id = ?2 AND list_id = ?3').bind(
+          (idx + 1) * 1000,
+          id,
+          listId,
+        ),
+      );
+    });
+  }
+
+  const hasChanges = stmts.length > 0 || !!data.bumpRound;
+  const now = c.get('now');
+  let nextRevision = list.revision;
+  let nextRound = list.round;
+  let nextModifiedAt = list.modified_at;
+  let nextExpiresAt = list.expires_at;
+
+  if (hasChanges) {
+    nextRevision = list.revision + 1;
+    nextRound = list.round + (data.bumpRound ? 1 : 0);
+    nextModifiedAt = now;
+    nextExpiresAt = computeExpiresAt(now, list.retention_days);
+    stmts.push(
+      c.env.DB.prepare(
+        `UPDATE lists
+         SET revision = ?2, round = ?3, modified_at = ?4, expires_at = ?5
+         WHERE id = ?1 AND revision = ?6`,
+      ).bind(listId, nextRevision, nextRound, nextModifiedAt, nextExpiresAt, list.revision),
+      c.env.DB.prepare('UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1'),
+    );
+    const res = await c.env.DB.batch(stmts);
+    const listUpdateRes = res[stmts.length - 2];
+    if ((listUpdateRes?.meta.changes ?? 0) !== 1) {
+      return apiError(c, 409, ErrorCode.ITEM_CHANGED);
+    }
+  }
+
+  const itemsRes = await c.env.DB.prepare(
+    `SELECT i.id, i.list_id, i.name, i.is_untitled, i.note, i.unit,
+            i.target, i.bought, i.checked, i.unavailable, i.position, i.revision,
+            p.revision AS photo_revision
+     FROM items AS i
+     LEFT JOIN photos AS p ON p.item_id = i.id
+     WHERE i.list_id = ?1
+     ORDER BY i.position ASC, i.id ASC`,
+  )
+    .bind(listId)
+    .all<ItemRow>();
+
+  const snapshot: ListSnapshotDto = {
+    id: list.id,
+    name: list.name,
+    revision: nextRevision,
+    round: nextRound,
+    retentionDays: list.retention_days,
+    modifiedAt: nextModifiedAt,
+    expiresAt: nextExpiresAt,
+    items: itemsRes.results.map(mapItemRowToDto),
+  };
+  return c.json(snapshot);
 });

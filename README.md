@@ -77,13 +77,13 @@ Optionally set `ALLOWED_ORIGINS` (comma-separated, e.g. `https://listcub.example
 
 ## Free-Tier Resource Budget
 
-Designed to run comfortably inside Cloudflare's free plan for a typical family (4 devices, 2 hours/day active foreground use, 30s polling):
+Designed to run comfortably inside Cloudflare's free plan for a typical family (4 devices, local-first editing with on-demand manual Sync):
 
 | Resource | Free Plan Limit | Expected Family Usage |
 | --- | --- | --- |
-| Workers Requests | 100,000 / day | ~960 poll checks/day + interactive edits (~1–2%) |
-| D1 Rows Read | 5,000,000 / day | Indexed version checks (~5 rows/check ≈ 4,800/day) |
-| D1 Rows Written | 100,000 / day | Zero writes on read/poll; writes only on user edits |
+| Workers Requests | 100,000 / day | Zero background polling; requests only on unlock and manual Sync (<0.5%) |
+| D1 Rows Read | 5,000,000 / day | On-demand list snapshots during manual Sync |
+| D1 Rows Written | 100,000 / day | Batched atomic writes only when user taps Sync |
 | D1 Storage | 500 MB / DB | Compressed photos ≤512 KiB (target 100–300 KiB) |
 
 ---

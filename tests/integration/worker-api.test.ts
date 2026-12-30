@@ -368,4 +368,102 @@ describe('Worker + D1 Integration Tests (Simplified Single-Role & ACCESS_PASSCOD
     expect(imp2.status).toBe(200);
     expect(((await imp2.json()) as any).status).toBe('already_imported');
   });
+
+  it('POST /lists/:id/sync applies creates/updates/deletes/order atomically and enforces optimistic revision, and Finish Shopping clears untouched items', async () => {
+    h = createTestHarness('001234');
+    const sess = await h.login('001234');
+
+    const { id: listId } = (await (
+      await h.req('/api/v1/lists', {
+        method: 'POST',
+        cookie: sess.cookie,
+        csrf: sess.csrf,
+        body: { name: 'Manual Sync List', retentionDays: 14 },
+      })
+    ).json()) as any;
+
+    // Initial sync: create 2 items in one batch
+    const sync1 = await h.req(`/api/v1/lists/${listId}/sync`, {
+      method: 'POST',
+      cookie: sess.cookie,
+      csrf: sess.csrf,
+      body: {
+        expectedRevision: 1,
+        creates: [
+          { id: 'itm_a', name: 'Apples', quantity: '3', unit: 'kg', bought: '0', checked: false, unavailable: false },
+          { id: 'itm_b', name: 'Bread', quantity: null, unit: null, bought: null, checked: false, unavailable: false },
+        ],
+        updates: [],
+        deletes: [],
+        order: ['itm_a', 'itm_b'],
+      },
+    });
+    expect(sync1.status).toBe(200);
+    const snap1 = (await sync1.json()) as any;
+    expect(snap1.revision).toBe(2);
+    expect(snap1.items).toHaveLength(2);
+
+    // Stale expectedRevision returns 409 ITEM_CHANGED
+    const staleSync = await h.req(`/api/v1/lists/${listId}/sync`, {
+      method: 'POST',
+      cookie: sess.cookie,
+      csrf: sess.csrf,
+      body: { expectedRevision: 1, creates: [], updates: [], deletes: ['itm_b'] },
+    });
+    expect(staleSync.status).toBe(409);
+
+    // Update Apples + delete Bread + create Cheese in one sync batch
+    const sync2 = await h.req(`/api/v1/lists/${listId}/sync`, {
+      method: 'POST',
+      cookie: sess.cookie,
+      csrf: sess.csrf,
+      body: {
+        expectedRevision: 2,
+        creates: [
+          { id: 'itm_c', name: 'Cheese', quantity: null, unit: null, bought: null, checked: false, unavailable: true },
+        ],
+        updates: [
+          { id: 'itm_a', name: 'Green Apples', quantity: '3', unit: 'kg', bought: '1', checked: false, unavailable: false },
+        ],
+        deletes: ['itm_b'],
+        order: ['itm_c', 'itm_a'],
+      },
+    });
+    expect(sync2.status).toBe(200);
+    const snap2 = (await sync2.json()) as any;
+    expect(snap2.revision).toBe(3);
+    expect(snap2.items.map((i: any) => i.name)).toEqual(['Cheese', 'Green Apples']);
+
+    // Finish shopping with untouched/partial non-unavailable items clears them and keeps unavailable Cheese
+    const preview = (await (
+      await h.req(`/api/v1/lists/${listId}/finish-preview`, { cookie: sess.cookie })
+    ).json()) as any;
+    expect(preview.hasChanges).toBe(true);
+    expect(preview.removeCount).toBe(1);
+    expect(preview.keepCount).toBe(1);
+    expect(preview.unavailableCount).toBe(1);
+
+    const fin1 = await h.req(`/api/v1/lists/${listId}/finish`, {
+      method: 'POST',
+      cookie: sess.cookie,
+      csrf: sess.csrf,
+      body: { expectedRevision: snap2.revision, round: snap2.round },
+    });
+    expect(fin1.status).toBe(200);
+
+    const snap3 = (await (await h.req(`/api/v1/lists/${listId}`, { cookie: sess.cookie })).json()) as any;
+    expect(snap3.items.map((i: any) => i.name)).toEqual(['Cheese']);
+    expect(snap3.items[0].unavailable).toBe(false);
+
+    // Finish shopping on a list with ONLY untouched items clears everything
+    const fin2 = await h.req(`/api/v1/lists/${listId}/finish`, {
+      method: 'POST',
+      cookie: sess.cookie,
+      csrf: sess.csrf,
+      body: { expectedRevision: snap3.revision, round: snap3.round, clearUnavailable: true },
+    });
+    expect(fin2.status).toBe(200);
+    const snap4 = (await (await h.req(`/api/v1/lists/${listId}`, { cookie: sess.cookie })).json()) as any;
+    expect(snap4.items).toHaveLength(0);
+  });
 });

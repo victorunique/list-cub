@@ -4,7 +4,6 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
-  Cloud,
   CloudOff,
   Flag,
   Lock,
@@ -12,6 +11,7 @@ import {
   Mic,
   MoreHorizontal,
   Plus,
+  RefreshCw,
   ShoppingBasket,
   SlidersHorizontal,
   Square,
@@ -23,34 +23,34 @@ import type {
   ListDirectoryEntry,
   ListSnapshotDto,
   LoginThrottleStatus,
-  SyncResponseDto,
 } from '@contracts/index';
 import {
   computeListProgress,
   deriveItemStatus,
-  evaluateOfflineOp,
   formatMilli,
   hasBatchDelimiter,
   isExpired,
   isItemPurchased,
+  mergeListSnapshots,
   normalizeDuplicateKey,
   parseBatchInput,
   parseQuantityToMilli,
   parseSingleItemText,
   remainingMilli,
+  type ConflictMarker,
   type ParsedDraftItem,
 } from '@domain/index';
 import { Modal } from './components/Modal.js';
 import { SettingsModal } from './components/SettingsModal.js';
 import {
   BatchPreviewModal,
-  ConflictModal,
   EditItemModal,
   FinishShoppingModal,
   ListSettingsModal,
   NewListModal,
   QuantityEditorModal,
 } from './components/ShoppingModals.js';
+import { SwipeableItemRow } from './components/SwipeableItemRow.js';
 import { UnlockScreen } from './components/UnlockScreen.js';
 import { api, ApiClientError } from './lib/api.js';
 import { generateId } from './lib/crypto.js';
@@ -63,18 +63,19 @@ import {
 import { compressPhotoFile } from './lib/photo.js';
 import {
   clearAllOfflineData,
-  commitOfflineProgressOp,
+  commitSyncedList,
   deleteOrdinaryListSnapshot,
   getMetaValue,
+  loadAllSyncStates,
+  loadBaselineSnapshot,
+  loadListSyncState,
   loadOrdinaryDirectory,
   loadOrdinaryListSnapshot,
-  loadQueuedOps,
-  removeQueuedOp,
+  saveLocalListEdit,
   saveOrdinaryDirectory,
-  saveOrdinaryListSnapshot,
   setMetaValue,
-  updateQueuedOp,
-  type QueuedProgressOp,
+  updateListConflicts,
+  type ListSyncState,
 } from './offline/db.js';
 
 interface UndoState {
@@ -84,6 +85,24 @@ interface UndoState {
   prevBought: string | null;
   prevChecked: boolean;
   prevUnavailable: boolean;
+}
+
+function computeDirectoryCounts(items: ItemDto[]): { totalCount: number; remainingCount: number } {
+  let remainingCount = 0;
+  for (const i of items) {
+    const target =
+      i.quantity !== null && parseQuantityToMilli(i.quantity).ok
+        ? (parseQuantityToMilli(i.quantity) as { ok: true; value: number }).value
+        : null;
+    const bought =
+      i.bought !== null && parseQuantityToMilli(i.bought, { allowZero: true }).ok
+        ? (parseQuantityToMilli(i.bought, { allowZero: true }) as { ok: true; value: number }).value
+        : 0;
+    if (!isItemPurchased({ target, bought, checked: i.checked, unavailable: i.unavailable })) {
+      remainingCount += 1;
+    }
+  }
+  return { totalCount: items.length, remainingCount };
 }
 
 export function App() {
@@ -102,13 +121,15 @@ export function App() {
   const [listUnavailableMsg, setListUnavailableMsg] = useState('');
 
   const requestEpochRef = useRef(0);
-  const syncEtagRef = useRef<string | null>(null);
   const syncInFlightRef = useRef(false);
-  const syncBackoffIdxRef = useRef(0);
 
-  // Offline queue & conflicts
-  const [queuedOps, setQueuedOps] = useState<QueuedProgressOp[]>([]);
-  const [activeConflict, setActiveConflict] = useState<QueuedProgressOp | null>(null);
+  // Manual sync & conflict tracking
+  const [syncing, setSyncing] = useState(false);
+  const [syncStates, setSyncStates] = useState<Record<string, ListSyncState>>({});
+  const [syncBanner, setSyncBanner] = useState<{ kind: 'info' | 'warn'; text: string } | null>(null);
+
+  // Swipe-to-delete state (only one row open at a time)
+  const [swipedItemId, setSwipedItemId] = useState<string | null>(null);
 
   // Photo object URLs
   const [photoUrls, setPhotoUrls] = useState<Record<string, string>>({});
@@ -142,17 +163,13 @@ export function App() {
     drafts: [],
   });
   const [finishModalOpen, setFinishModalOpen] = useState(false);
-  const [finishPreview, setFinishPreview] = useState<FinishPreviewDto | null>(null);
-  const [finishStale, setFinishStale] = useState(false);
   const [finishBusy, setFinishBusy] = useState(false);
   const [finishError, setFinishError] = useState('');
-  const finishKeyRef = useRef<string>('');
 
   // Wake lock & PWA update
   const wakeLockRef = useRef(new WakeLockController());
   const [wakeLockEnabled, setWakeLockEnabled] = useState(false);
   const [swUpdateWaiting, setSwUpdateWaiting] = useState<ServiceWorker | null>(null);
-  const [syncErrorBanner, setSyncErrorBanner] = useState('');
 
   const quickPhotoInputRef = useRef<HTMLInputElement>(null);
 
@@ -163,6 +180,16 @@ export function App() {
     photoUrlsRef.current = {};
     setPhotoUrls({});
     setLightboxPhoto(null);
+  }, []);
+
+  const refreshAllSyncStates = useCallback(async (partition: string) => {
+    if (!partition) return;
+    const all = await loadAllSyncStates(partition).catch(() => []);
+    const map: Record<string, ListSyncState> = {};
+    for (const s of all) {
+      map[s.listId] = s;
+    }
+    setSyncStates(map);
   }, []);
 
   // Register Service Worker safely
@@ -236,30 +263,49 @@ export function App() {
     }
   }, []);
 
+  const handleSessionExpired = useCallback(async () => {
+    await clearAllOfflineData().catch(() => undefined);
+    revokeAllPhotos();
+    setSyncStates({});
+    await refreshPreSessionState();
+    setPhase('locked');
+    setUnlockMessage('Your session ended. Please unlock ListCub again.');
+  }, [refreshPreSessionState, revokeAllPhotos]);
+
+  /**
+   * Open a list. Prefers local cached snapshot if it has unsynced local edits
+   * (or when offline / not forcing remote) so local changes are never overwritten.
+   */
   const openList = useCallback(
-    async (listId: string, options: { partition?: string } = {}) => {
+    async (listId: string, options: { partition?: string; forceRemote?: boolean } = {}) => {
       const part = options.partition ?? cachePartition;
 
       setActiveListId(listId);
       setListUnavailableMsg('');
       setUndo(null);
+      setSwipedItemId(null);
       if (part) {
         setMetaValue(`lastList:${part}`, listId).catch(() => undefined);
       }
 
       const epoch = ++requestEpochRef.current;
 
-      if (!navigator.onLine) {
-        if (part) {
-          const cached = await loadOrdinaryListSnapshot(part, listId).catch(() => null);
-          const nowSec = Math.floor(Date.now() / 1000);
-          if (cached && !isExpired(cached.expiresAt, nowSec)) {
-            setActiveList(cached);
-          } else {
-            setActiveList(null);
-            setListUnavailableMsg('This list isn’t available offline.');
-          }
+      const cached = part ? await loadOrdinaryListSnapshot(part, listId).catch(() => null) : null;
+      const syncState = part ? await loadListSyncState(part, listId).catch(() => null) : null;
+      const nowSec = Math.floor(Date.now() / 1000);
+
+      // Use local snapshot when offline, when dirty (unsynced local edits), or when already cached and not forcing remote
+      if (cached && (!navigator.onLine || syncState?.dirty || !options.forceRemote)) {
+        if (!isExpired(cached.expiresAt, nowSec)) {
+          setActiveList(cached);
+          if (part) await refreshAllSyncStates(part);
+          return;
         }
+      }
+
+      if (!navigator.onLine) {
+        setActiveList(null);
+        setListUnavailableMsg('This list isn’t available offline.');
         return;
       }
 
@@ -268,16 +314,19 @@ export function App() {
         if (requestEpochRef.current !== epoch) return;
         setActiveList(data);
         if (part) {
-          await saveOrdinaryListSnapshot(part, data).catch(() => undefined);
+          const survivingConflicts: Record<string, ConflictMarker> = {};
+          const existingConflicts = syncState?.conflicts ?? {};
+          const validIds = new Set(data.items.map((i) => i.id));
+          for (const [k, v] of Object.entries(existingConflicts)) {
+            if (validIds.has(k)) survivingConflicts[k] = v;
+          }
+          await commitSyncedList(part, data, survivingConflicts).catch(() => undefined);
+          await refreshAllSyncStates(part);
         }
       } catch (err) {
         if (requestEpochRef.current !== epoch) return;
         if (err instanceof ApiClientError && err.status === 401) {
-          await clearAllOfflineData().catch(() => undefined);
-          revokeAllPhotos();
-          await refreshPreSessionState();
-          setPhase('locked');
-          setUnlockMessage('Your session ended. Please unlock ListCub again.');
+          await handleSessionExpired();
           return;
         }
         if (err instanceof ApiClientError && (err.status === 403 || err.status === 404)) {
@@ -286,108 +335,17 @@ export function App() {
           setListUnavailableMsg('This list is no longer available.');
           return;
         }
-        if (part) {
-          const cached = await loadOrdinaryListSnapshot(part, listId).catch(() => null);
-          if (cached) {
-            setActiveList(cached);
-            return;
-          }
+        if (cached) {
+          setActiveList(cached);
+          return;
         }
         setListUnavailableMsg('Couldn’t load this list.');
       }
     },
-    [cachePartition, refreshPreSessionState, revokeAllPhotos],
+    [cachePartition, handleSessionExpired, refreshAllSyncStates],
   );
 
-  // Replay queued offline progress ops upon reconnect
-  const replayOfflineQueue = useCallback(async (partition: string) => {
-    if (!partition || !navigator.onLine) return;
-    const ops = await loadQueuedOps(partition).catch(() => []);
-    setQueuedOps(ops);
-    if (ops.length === 0) return;
-
-    for (const op of ops) {
-      if (op.state === 'conflict') continue;
-      try {
-        const { data: srvList } = await api.request<ListSnapshotDto>(`/api/v1/lists/${op.listId}`);
-        const srvItem = srvList.items.find((i) => i.id === op.itemId) ?? null;
-        const srvParsed = srvItem
-          ? {
-              id: srvItem.id,
-              revision: srvItem.revision,
-              target:
-                srvItem.quantity !== null && parseQuantityToMilli(srvItem.quantity).ok
-                  ? (parseQuantityToMilli(srvItem.quantity) as { ok: true; value: number }).value
-                  : null,
-              bought:
-                srvItem.bought !== null &&
-                parseQuantityToMilli(srvItem.bought, { allowZero: true }).ok
-                  ? (
-                      parseQuantityToMilli(srvItem.bought, { allowZero: true }) as {
-                        ok: true;
-                        value: number;
-                      }
-                    ).value
-                  : 0,
-              checked: srvItem.checked,
-              unavailable: srvItem.unavailable,
-            }
-          : null;
-
-        const decision = evaluateOfflineOp(op, srvList.round, srvParsed);
-        if (decision.action === 'discard_missing' || decision.action === 'already_synced') {
-          await removeQueuedOp(op.opId);
-        } else if (decision.action === 'submit') {
-          await updateQueuedOp({ ...op, state: 'sending' });
-          await api.request(`/api/v1/lists/${op.listId}/items/${op.itemId}/progress`, {
-            method: 'PUT',
-            idempotencyKey: op.opId,
-            body: {
-              baseItemRevision: op.baseItemRevision,
-              round: op.round,
-              ...(op.desiredBought !== null
-                ? { bought: formatMilli(op.desiredBought) }
-                : { checked: !!op.desiredChecked }),
-              offlineReplay: true,
-            },
-          });
-          await removeQueuedOp(op.opId);
-        } else if (
-          decision.action === 'conflict_progress' ||
-          decision.action === 'conflict_round_or_target'
-        ) {
-          await updateQueuedOp({
-            ...op,
-            state: 'conflict',
-            conflictKind: decision.action === 'conflict_progress' ? 'progress' : 'round_or_target',
-            conflictServerItem: decision.serverItem,
-          });
-        }
-      } catch (err) {
-        if (err instanceof ApiClientError && err.status === 401) {
-          await clearAllOfflineData().catch(() => undefined);
-          setQueuedOps([]);
-          await refreshPreSessionState();
-          setPhase('locked');
-          setUnlockMessage('Your session ended. Please unlock ListCub again.');
-          return;
-        }
-        if (err instanceof ApiClientError && (err.status === 403 || err.status === 404)) {
-          await removeQueuedOp(op.opId);
-          await deleteOrdinaryListSnapshot(partition, op.listId).catch(() => undefined);
-        } else {
-          await updateQueuedOp({ ...op, state: 'failed' });
-        }
-      }
-    }
-
-    const remaining = await loadQueuedOps(partition).catch(() => []);
-    setQueuedOps(remaining);
-    const firstConflict = remaining.find((o) => o.state === 'conflict') ?? null;
-    if (firstConflict) setActiveConflict(firstConflict);
-  }, [refreshPreSessionState]);
-
-  // Bootstrap application
+  // Bootstrap application (loads initial state once; no background polling)
   const bootstrap = useCallback(async () => {
     try {
       const { data } = await api.request<BootstrapResponse>('/api/v1/bootstrap');
@@ -406,7 +364,7 @@ export function App() {
       await setMetaValue('activePartition', data.cachePartition).catch(() => undefined);
       setPhase('ready');
 
-      await replayOfflineQueue(data.cachePartition);
+      await refreshAllSyncStates(data.cachePartition);
       const lists = await fetchDirectory(data.cachePartition);
       const lastId = await getMetaValue<string>(`lastList:${data.cachePartition}`).catch(() => null);
       const candidate = (lastId && lists.find((l) => l.id === lastId)) || lists[0] || null;
@@ -423,8 +381,7 @@ export function App() {
           if (cachedDir) {
             setCachePartition(part);
             setDirectory(cachedDir);
-            const ops = await loadQueuedOps(part).catch(() => []);
-            setQueuedOps(ops);
+            await refreshAllSyncStates(part);
             setPhase('ready');
             const lastId = await getMetaValue<string>(`lastList:${part}`).catch(() => null);
             const target = (lastId && cachedDir.find((l) => l.id === lastId)) || cachedDir[0];
@@ -453,76 +410,18 @@ export function App() {
           : 'Could not reach the ListCub server. Check your Worker Secret (ACCESS_PASSCODE) and D1 binding.',
       );
     }
-  }, [fetchDirectory, openList, replayOfflineQueue]);
+  }, [fetchDirectory, openList, refreshAllSyncStates]);
 
   useEffect(() => {
     bootstrap();
   }, []);
 
-  // Lightweight 30s foreground sync check
-  const runSyncCheck = useCallback(async () => {
-    if (phase !== 'ready' || !navigator.onLine || document.visibilityState !== 'visible') return;
-    if (syncInFlightRef.current) return;
-    syncInFlightRef.current = true;
-    try {
-      if (cachePartition) {
-        await replayOfflineQueue(cachePartition);
-      }
-      const query = activeListId ? `?listId=${encodeURIComponent(activeListId)}` : '';
-      const { status, etag } = await api.request<SyncResponseDto>(`/api/v1/sync${query}`, {
-        etag: syncEtagRef.current ?? undefined,
-      });
-      syncBackoffIdxRef.current = 0;
-      setSyncErrorBanner('');
-
-      if (status !== 304) {
-        if (etag) syncEtagRef.current = etag;
-        await fetchDirectory(cachePartition);
-        if (activeListId) {
-          await openList(activeListId, { partition: cachePartition });
-        }
-      }
-    } catch (err) {
-      if (err instanceof ApiClientError && err.status === 401) {
-        await clearAllOfflineData().catch(() => undefined);
-        revokeAllPhotos();
-        await refreshPreSessionState();
-        setPhase('locked');
-        setUnlockMessage('Your session ended. Please unlock ListCub again.');
-        return;
-      }
-      syncBackoffIdxRef.current = Math.min(syncBackoffIdxRef.current + 1, 3);
-      setSyncErrorBanner('Sync delayed. Showing last known data.');
-    } finally {
-      syncInFlightRef.current = false;
-    }
-  }, [activeListId, cachePartition, fetchDirectory, openList, phase, refreshPreSessionState, replayOfflineQueue, revokeAllPhotos]);
-
-  useEffect(() => {
-    if (phase !== 'ready') return;
-    const intervals = [30_000, 60_000, 120_000, 300_000];
-    let timer: number;
-
-    const schedule = () => {
-      const delay = intervals[syncBackoffIdxRef.current] ?? 30_000;
-      timer = window.setTimeout(async () => {
-        await runSyncCheck();
-        schedule();
-      }, delay);
-    };
-    schedule();
-
-    return () => window.clearTimeout(timer);
-  }, [phase, runSyncCheck]);
-
-  // Network & visibility lifecycle
+  // Network & visibility lifecycle (NO auto-sync on online/visibility/pageshow)
   useEffect(() => {
     const onOnline = () => {
       setOnline(true);
       if (phase === 'locked') {
         void refreshPreSessionState();
-      } else {
-        runSyncCheck();
       }
     };
     const onOffline = () => {
@@ -535,8 +434,6 @@ export function App() {
         if (wakeLockEnabled) wakeLockRef.current.acquire();
         if (phase === 'locked') {
           void refreshPreSessionState();
-        } else {
-          runSyncCheck();
         }
       }
     };
@@ -544,12 +441,8 @@ export function App() {
       wakeLockRef.current.release();
     };
     const onPageShow = (e: PageTransitionEvent) => {
-      if (e.persisted) {
-        if (phase === 'locked') {
-          void refreshPreSessionState();
-        } else {
-          runSyncCheck();
-        }
+      if (e.persisted && phase === 'locked') {
+        void refreshPreSessionState();
       }
     };
 
@@ -566,7 +459,220 @@ export function App() {
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('pageshow', onPageShow);
     };
-  }, [phase, refreshPreSessionState, runSyncCheck, wakeLockEnabled]);
+  }, [phase, refreshPreSessionState, wakeLockEnabled]);
+
+  // --- Manual Sync with 3-Way Auto-Merge ---
+  const syncSingleList = useCallback(
+    async (partition: string, listId: string, attempt = 0): Promise<number> => {
+      let remote: ListSnapshotDto;
+      try {
+        const { data } = await api.request<ListSnapshotDto>(`/api/v1/lists/${listId}`);
+        remote = data;
+      } catch (err) {
+        if (err instanceof ApiClientError && (err.status === 403 || err.status === 404)) {
+          await deleteOrdinaryListSnapshot(partition, listId).catch(() => undefined);
+          return 0;
+        }
+        throw err;
+      }
+
+      const [local, baseline, state] = await Promise.all([
+        loadOrdinaryListSnapshot(partition, listId).catch(() => null),
+        loadBaselineSnapshot(partition, listId).catch(() => null),
+        loadListSyncState(partition, listId).catch(() => null),
+      ]);
+
+      const existingConflicts = state?.conflicts ?? {};
+
+      // If no local edits exist on this list, simply fast-forward to remote
+      if (!state?.dirty || !local) {
+        const validIds = new Set(remote.items.map((i) => i.id));
+        const surviving: Record<string, ConflictMarker> = {};
+        for (const [k, v] of Object.entries(existingConflicts)) {
+          if (validIds.has(k)) surviving[k] = v;
+        }
+        await commitSyncedList(partition, remote, surviving);
+        return 0;
+      }
+
+      // 3-way auto-merge: base vs local vs remote (never lose data)
+      const baseItems = baseline?.items ?? [];
+      const merged = mergeListSnapshots(baseItems, local.items, remote.items, generateId);
+
+      const combinedConflicts: Record<string, ConflictMarker> = {
+        ...existingConflicts,
+        ...merged.conflicts,
+      };
+      const mergedIds = new Set(merged.mergedItems.map((i) => i.id));
+      for (const k of Object.keys(combinedConflicts)) {
+        if (!mergedIds.has(k)) delete combinedConflicts[k];
+      }
+
+      let authoritative = remote;
+      if (merged.hasMutations || state.bumpedRound) {
+        try {
+          const { data } = await api.request<ListSnapshotDto>(`/api/v1/lists/${listId}/sync`, {
+            method: 'POST',
+            body: {
+              expectedRevision: remote.revision,
+              creates: merged.creates,
+              updates: merged.updates,
+              deletes: merged.deletes,
+              order: merged.mergedItems.map((i) => i.id),
+              bumpRound: state.bumpedRound || undefined,
+            },
+          });
+          authoritative = data;
+        } catch (err) {
+          if (err instanceof ApiClientError && err.status === 409 && attempt < 2) {
+            return syncSingleList(partition, listId, attempt + 1);
+          }
+          throw err;
+        }
+      }
+
+      await commitSyncedList(partition, authoritative, combinedConflicts);
+      return Object.keys(merged.conflicts).length;
+    },
+    [],
+  );
+
+  const handleManualSync = useCallback(async () => {
+    if (phase !== 'ready' || !cachePartition) return;
+    if (!navigator.onLine) {
+      setSyncBanner({ kind: 'warn', text: 'You are offline. Changes are saved locally until you sync.' });
+      return;
+    }
+    if (syncInFlightRef.current) return;
+    syncInFlightRef.current = true;
+    setSyncing(true);
+    setSyncBanner(null);
+
+    try {
+      const allStates = await loadAllSyncStates(cachePartition).catch(() => []);
+      const targetIds = new Set<string>();
+      for (const s of allStates) {
+        if (s.dirty) targetIds.add(s.listId);
+      }
+      if (activeListId) targetIds.add(activeListId);
+
+      let newConflictsTotal = 0;
+      for (const id of targetIds) {
+        newConflictsTotal += await syncSingleList(cachePartition, id);
+      }
+
+      const freshDir = await fetchDirectory(cachePartition);
+      await refreshAllSyncStates(cachePartition);
+
+      if (activeListId) {
+        const stillExists = freshDir.some((l) => l.id === activeListId);
+        if (stillExists) {
+          const updated = await loadOrdinaryListSnapshot(cachePartition, activeListId).catch(() => null);
+          if (updated) {
+            setActiveList(updated);
+          }
+        } else {
+          setActiveList(null);
+          setActiveListId(null);
+          if (freshDir[0]) {
+            await openList(freshDir[0].id, { partition: cachePartition });
+          }
+        }
+      } else if (freshDir[0]) {
+        await openList(freshDir[0].id, { partition: cachePartition });
+      }
+
+      if (newConflictsTotal > 0) {
+        setSyncBanner({
+          kind: 'warn',
+          text: `Synced with ${newConflictsTotal} conflict items highlighted. Both versions were kept.`,
+        });
+      } else {
+        setSyncBanner({ kind: 'info', text: 'Synced with cloud.' });
+        window.setTimeout(() => {
+          setSyncBanner((prev) => (prev?.text === 'Synced with cloud.' ? null : prev));
+        }, 3000);
+      }
+    } catch (err) {
+      if (err instanceof ApiClientError && err.status === 401) {
+        await handleSessionExpired();
+        return;
+      }
+      setSyncBanner({
+        kind: 'warn',
+        text: err instanceof Error ? `Sync failed: ${err.message}` : 'Sync failed. Local changes are safe.',
+      });
+    } finally {
+      syncInFlightRef.current = false;
+      setSyncing(false);
+    }
+  }, [
+    activeListId,
+    cachePartition,
+    fetchDirectory,
+    handleSessionExpired,
+    openList,
+    phase,
+    refreshAllSyncStates,
+    syncSingleList,
+  ]);
+
+  // --- Local-First Mutation Helper ---
+  const commitLocalMutation = useCallback(
+    async (
+      nextItems: ItemDto[],
+      options: {
+        bumpedRound?: boolean;
+        conflicts?: Record<string, ConflictMarker>;
+        incrementPending?: boolean;
+      } = {},
+    ) => {
+      if (!activeList || !cachePartition) return;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const updatedSnapshot: ListSnapshotDto = {
+        ...activeList,
+        modifiedAt: nowSec,
+        items: nextItems,
+      };
+      setActiveList(updatedSnapshot);
+
+      const { totalCount, remainingCount } = computeDirectoryCounts(nextItems);
+      setDirectory((prev) => {
+        const nextDir = prev.map((d) =>
+          d.id === activeList.id ? { ...d, totalCount, remainingCount, modifiedAt: nowSec } : d,
+        );
+        saveOrdinaryDirectory(cachePartition, nextDir).catch(() => undefined);
+        return nextDir;
+      });
+
+      const nextState = await saveLocalListEdit(cachePartition, updatedSnapshot, options).catch(() => null);
+      if (nextState) {
+        setSyncStates((prev) => ({ ...prev, [activeList.id]: nextState }));
+      }
+    },
+    [activeList, cachePartition],
+  );
+
+  const activeConflicts = useMemo<Record<string, ConflictMarker>>(
+    () => (activeListId ? (syncStates[activeListId]?.conflicts ?? {}) : {}),
+    [activeListId, syncStates],
+  );
+
+  const resolveConflictItem = useCallback(
+    async (itemId: string) => {
+      if (!activeListId || !cachePartition) return;
+      const next = { ...activeConflicts };
+      if (!next[itemId]) return;
+      delete next[itemId];
+      await updateListConflicts(cachePartition, activeListId, next).catch(() => undefined);
+      setSyncStates((prev) => {
+        const cur = prev[activeListId];
+        if (!cur) return prev;
+        return { ...prev, [activeListId]: { ...cur, conflicts: next } };
+      });
+    },
+    [activeConflicts, activeListId, cachePartition],
+  );
 
   const showUndoToast = useCallback((state: UndoState) => {
     setUndo(state);
@@ -574,7 +680,7 @@ export function App() {
     undoTimerRef.current = window.setTimeout(() => setUndo(null), 6000);
   }, []);
 
-  // Update item progress (online & offline)
+  // Update item progress (local-first)
   const updateItemProgress = useCallback(
     async (
       item: ItemDto,
@@ -582,7 +688,6 @@ export function App() {
       options: { showUndoLabel?: string } = {},
     ) => {
       if (!activeList) return;
-      const listId = activeList.id;
 
       const prevBought = item.bought;
       const prevChecked = item.checked;
@@ -598,101 +703,50 @@ export function App() {
           ? { ...i, bought: nextBought, checked: nextChecked, unavailable: nextUnavailable }
           : i,
       );
-      const optimisticSnapshot: ListSnapshotDto = { ...activeList, items: updatedItems };
-      setActiveList(optimisticSnapshot);
 
-      if (!navigator.onLine) {
-        const targetMilli =
-          item.quantity !== null
-            ? (parseQuantityToMilli(item.quantity) as { ok: true; value: number }).value
-            : null;
-        const baseBoughtMilli =
-          item.bought !== null
-            ? (parseQuantityToMilli(item.bought, { allowZero: true }) as { ok: true; value: number })
-                .value
-            : 0;
-        const desiredBoughtMilli =
-          nextBought !== null
-            ? (parseQuantityToMilli(nextBought, { allowZero: true }) as { ok: true; value: number })
-                .value
-            : null;
+      await commitLocalMutation(updatedItems);
 
-        const op: QueuedProgressOp = {
-          opId: generateId('op'),
-          partition: cachePartition,
-          listId,
+      if (options.showUndoLabel) {
+        showUndoToast({
+          listId: activeList.id,
           itemId: item.id,
-          round: activeList.round,
-          baseItemRevision: item.revision,
-          baseTarget: targetMilli,
-          baseBought: baseBoughtMilli,
-          baseChecked: prevChecked,
-          desiredBought: desiredBoughtMilli,
-          desiredChecked: targetMilli === null ? nextChecked : null,
-          state: 'queued',
-          createdAt: Date.now(),
-        };
-        await commitOfflineProgressOp(cachePartition, optimisticSnapshot, op);
-        const allOps = await loadQueuedOps(cachePartition);
-        setQueuedOps(allOps);
-        if (options.showUndoLabel) {
-          showUndoToast({
-            listId,
-            itemId: item.id,
-            label: options.showUndoLabel,
-            prevBought,
-            prevChecked,
-            prevUnavailable,
-          });
-        }
-        return;
-      }
-
-      try {
-        const { data } = await api.request<{ item: ItemDto }>(
-          `/api/v1/lists/${listId}/items/${item.id}/progress`,
-          {
-            method: 'PUT',
-            idempotencyKey: generateId('prg'),
-            body: {
-              baseItemRevision: item.revision,
-              round: activeList.round,
-              ...(item.quantity !== null ? { bought: nextBought! } : { checked: nextChecked }),
-              unavailable: nextUnavailable,
-            },
-          },
-        );
-        const committedSnapshot: ListSnapshotDto = {
-          ...activeList,
-          revision: activeList.revision + 1,
-          items: activeList.items.map((i) => (i.id === item.id ? data.item : i)),
-        };
-        setActiveList(committedSnapshot);
-        if (cachePartition) {
-          await saveOrdinaryListSnapshot(cachePartition, committedSnapshot).catch(() => undefined);
-        }
-        fetchDirectory(cachePartition).catch(() => undefined);
-        if (options.showUndoLabel) {
-          showUndoToast({
-            listId,
-            itemId: item.id,
-            label: options.showUndoLabel,
-            prevBought,
-            prevChecked,
-            prevUnavailable,
-          });
-        }
-      } catch (err) {
-        await openList(listId);
-        throw err;
+          label: options.showUndoLabel,
+          prevBought,
+          prevChecked,
+          prevUnavailable,
+        });
       }
     },
-    [activeList, cachePartition, fetchDirectory, openList, showUndoToast],
+    [activeList, commitLocalMutation, showUndoToast],
   );
 
-  // Quick add submission
+  // Delete item locally (used by both Swipe-to-Delete and EditItemModal)
+  const handleDeleteItem = useCallback(
+    async (itemId: string) => {
+      if (!activeList) return;
+      const updatedItems = activeList.items.filter((i) => i.id !== itemId);
+
+      // If this item was part of a conflict pair, clear the conflict highlight on its surviving partner
+      const nextConflicts = { ...activeConflicts };
+      const deletedMarker = nextConflicts[itemId];
+      if (deletedMarker) {
+        delete nextConflicts[itemId];
+        for (const [otherId, marker] of Object.entries(nextConflicts)) {
+          if (marker.groupId === deletedMarker.groupId) {
+            delete nextConflicts[otherId];
+          }
+        }
+      }
+
+      setSwipedItemId(null);
+      await commitLocalMutation(updatedItems, { conflicts: nextConflicts });
+    },
+    [activeConflicts, activeList, commitLocalMutation],
+  );
+
+  // Quick add submission (local-first)
   const handleQuickAddSubmit = useCallback(async () => {
-    if (!activeList || !online) return;
+    if (!activeList) return;
     const raw = quickInput.trim();
     if (!raw) return;
 
@@ -717,60 +771,138 @@ export function App() {
       return;
     }
 
-    setQuickInput('');
-    try {
-      await api.request(`/api/v1/lists/${activeList.id}/items`, {
-        method: 'POST',
-        body: {
-          id: generateId('itm'),
-          name: parsed.name,
-          quantity: parsed.quantity,
-          unit: parsed.unit,
-        },
-      });
-      await openList(activeList.id);
-      await fetchDirectory(cachePartition);
-    } catch {
-      setQuickInput(raw);
-    }
-  }, [activeList, cachePartition, fetchDirectory, online, openList, quickInput]);
+    const maxPos = activeList.items.reduce((m, i) => Math.max(m, i.position), 0);
+    const newItem: ItemDto = {
+      id: generateId('itm'),
+      listId: activeList.id,
+      name: parsed.name,
+      isUntitled: false,
+      note: null,
+      unit: parsed.unit,
+      quantity: parsed.quantity,
+      bought: parsed.quantity !== null ? '0' : null,
+      checked: false,
+      unavailable: false,
+      position: maxPos + 1000,
+      revision: 1,
+      hasPhoto: false,
+      photoRevision: null,
+    };
 
-  // Reorder items
+    setQuickInput('');
+    await commitLocalMutation([...activeList.items, newItem]);
+  }, [activeList, commitLocalMutation, quickInput]);
+
+  // Reorder items (local-first)
   const handleReorder = useCallback(
     async (newOrderIds: string[]) => {
-      if (!activeList || !online) return;
+      if (!activeList) return;
       const byId = new Map(activeList.items.map((i) => [i.id, i]));
-      const reordered = newOrderIds.map((id) => byId.get(id)!).filter(Boolean);
-      setActiveList({ ...activeList, items: reordered });
-      try {
-        await api.request(`/api/v1/lists/${activeList.id}/order`, {
-          method: 'PUT',
-          body: { expectedRevision: activeList.revision, itemIds: newOrderIds },
-        });
-        await openList(activeList.id);
-      } catch {
-        await openList(activeList.id);
-      }
+      const reordered = newOrderIds
+        .map((id, idx) => {
+          const item = byId.get(id);
+          return item ? { ...item, position: (idx + 1) * 1000 } : null;
+        })
+        .filter((x): x is ItemDto => x !== null);
+      await commitLocalMutation(reordered);
     },
-    [activeList, online, openList],
+    [activeList, commitLocalMutation],
   );
 
-  // Open Finish Shopping preview
-  const openFinishPreview = useCallback(async () => {
-    if (!activeList || !online || queuedOps.length > 0) return;
-    setFinishError('');
-    setFinishStale(false);
-    setFinishModalOpen(true);
-    finishKeyRef.current = generateId('fin');
-    try {
-      const { data } = await api.request<FinishPreviewDto>(
-        `/api/v1/lists/${activeList.id}/finish-preview`,
-      );
-      setFinishPreview(data);
-    } catch (err) {
-      setFinishError(err instanceof Error ? err.message : 'Couldn’t load preview.');
+  // Local Finish Shopping preview
+  const finishPreview = useMemo(() => {
+    if (!activeList) return null;
+    let removeCount = 0;
+    let keepCount = 0;
+    let unavailableCount = 0;
+    const partialRemainders: FinishPreviewDto['partialRemainders'] = [];
+
+    for (const item of activeList.items) {
+      if (item.unavailable) {
+        unavailableCount += 1;
+        keepCount += 1;
+        if (item.quantity !== null) {
+          const t = parseQuantityToMilli(item.quantity);
+          const b = item.bought !== null ? parseQuantityToMilli(item.bought, { allowZero: true }) : null;
+          if (t.ok && b && b.ok && b.value > 0 && b.value < t.value) {
+            partialRemainders.push({
+              itemId: item.id,
+              name: item.name,
+              remaining: formatMilli(remainingMilli(t.value, b.value)),
+              unit: item.unit,
+            });
+          }
+        }
+      } else {
+        removeCount += 1;
+      }
     }
-  }, [activeList, online, queuedOps.length]);
+
+    return {
+      removeCount,
+      keepCount,
+      unavailableCount,
+      totalCount: activeList.items.length,
+      partialRemainders,
+    };
+  }, [activeList]);
+
+  // Execute Finish Shopping locally (clears non-unavailable items, or all items if clearUnavailable=true)
+  const handleConfirmFinish = useCallback(
+    async (clearUnavailable: boolean) => {
+      if (!activeList) return;
+      setFinishBusy(true);
+      setFinishError('');
+      try {
+        const nextItems: ItemDto[] = [];
+        if (!clearUnavailable) {
+          for (const item of activeList.items) {
+            if (!item.unavailable) continue;
+            if (item.quantity !== null) {
+              const t = parseQuantityToMilli(item.quantity);
+              const b =
+                item.bought !== null
+                  ? parseQuantityToMilli(item.bought, { allowZero: true })
+                  : null;
+              const nextTarget =
+                t.ok && b && b.ok && b.value > 0 && b.value < t.value
+                  ? formatMilli(remainingMilli(t.value, b.value))
+                  : item.quantity;
+              nextItems.push({
+                ...item,
+                quantity: nextTarget,
+                bought: '0',
+                unavailable: false,
+              });
+            } else {
+              nextItems.push({
+                ...item,
+                checked: false,
+                unavailable: false,
+              });
+            }
+          }
+        }
+
+        const survivingIds = new Set(nextItems.map((i) => i.id));
+        const nextConflicts: Record<string, ConflictMarker> = {};
+        for (const [k, v] of Object.entries(activeConflicts)) {
+          if (survivingIds.has(k)) nextConflicts[k] = v;
+        }
+
+        await commitLocalMutation(nextItems, {
+          bumpedRound: true,
+          conflicts: nextConflicts,
+        });
+        setFinishModalOpen(false);
+      } catch (err) {
+        setFinishError(err instanceof Error ? err.message : 'Couldn’t finish shopping.');
+      } finally {
+        setFinishBusy(false);
+      }
+    },
+    [activeConflicts, activeList, commitLocalMutation],
+  );
 
   const { pendingItems, purchasedItems, progress } = useMemo(() => {
     if (!activeList) {
@@ -816,6 +948,13 @@ export function App() {
     return map;
   }, [activeList]);
 
+  const totalPendingChanges = useMemo(
+    () => Object.values(syncStates).reduce((sum, s) => sum + (s.dirty ? Math.max(1, s.pendingCount) : 0), 0),
+    [syncStates],
+  );
+
+  const activeConflictCount = Object.keys(activeConflicts).length;
+
   if (phase === 'loading') {
     return (
       <div className="lockpage">
@@ -842,7 +981,7 @@ export function App() {
           await setMetaValue('activePartition', sess.cachePartition).catch(() => undefined);
           await setMetaValue('lockedFlag', false).catch(() => undefined);
           setPhase('ready');
-          await replayOfflineQueue(sess.cachePartition);
+          await refreshAllSyncStates(sess.cachePartition);
           const lists = await fetchDirectory(sess.cachePartition);
           const lastId = await getMetaValue<string>(`lastList:${sess.cachePartition}`).catch(() => null);
           const candidate = (lastId && lists.find((l) => l.id === lastId)) || lists[0] || null;
@@ -853,9 +992,6 @@ export function App() {
       />
     );
   }
-
-  const conflictCount = queuedOps.filter((o) => o.state === 'conflict').length;
-  const pendingCount = queuedOps.length;
 
   const renderListNavItems = (onPick?: () => void, hideTitle = false) => (
     <div className="listnav">
@@ -916,12 +1052,23 @@ export function App() {
         : null;
     const photoKey = `${item.id}:${item.photoRevision ?? 1}`;
     const photoUrl = item.hasPhoto ? photoUrls[photoKey] : undefined;
+    const conflict = activeConflicts[item.id];
+    const conflictClass = conflict
+      ? conflict.side === 'local'
+        ? ' conflict-local'
+        : ' conflict-remote'
+      : '';
 
     return (
-      <div
+      <SwipeableItemRow
         key={item.id}
-        className={`item-row${isPurchasedRow ? ' done' : ''}${dragItemId === item.id ? ' dragging' : ''}`}
-        draggable={online && !isPurchasedRow}
+        itemId={item.id}
+        itemName={item.name}
+        isOpen={swipedItemId === item.id}
+        onOpenChange={(open) => setSwipedItemId(open ? item.id : null)}
+        onDelete={() => void handleDeleteItem(item.id)}
+        className={`item-row${isPurchasedRow ? ' done' : ''}${dragItemId === item.id ? ' dragging' : ''}${conflictClass}`}
+        draggable={!isPurchasedRow}
         onDragStart={() => setDragItemId(item.id)}
         onDragOver={(e) => {
           if (dragItemId && dragItemId !== item.id) e.preventDefault();
@@ -940,7 +1087,7 @@ export function App() {
           setDragItemId(null);
         }}
         onDragEnd={() => setDragItemId(null)}
-        data-testid={`item-row-${item.id}`}
+        testId={`item-row-${item.id}`}
       >
         <button
           type="button"
@@ -971,17 +1118,39 @@ export function App() {
           </span>
         </button>
 
-        <button
-          type="button"
-          className="item-name-btn"
-          disabled={!online}
-          data-testid={`edit-trigger-${item.id}`}
-          onClick={() => setEditItem(item)}
-        >
-          <span className="item-title">{item.name}</span>
-          {item.note && <small>{item.note}</small>}
-          {item.unavailable && <span className="unavail-badge">Unavailable</span>}
-        </button>
+        <div className="fill" style={{ minWidth: 0 }}>
+          <button
+            type="button"
+            className="item-name-btn full"
+            data-testid={`edit-trigger-${item.id}`}
+            onClick={() => setEditItem(item)}
+          >
+            <span className="item-title">{item.name}</span>
+            {item.note && <small>{item.note}</small>}
+            {item.unavailable && <span className="unavail-badge">Unavailable</span>}
+          </button>
+          {conflict && (
+            <div className="conflict-meta" data-testid={`conflict-badge-${item.id}`}>
+              <span className={`conflict-badge ${conflict.side}`}>
+                {conflict.reason === 'both_modified'
+                  ? conflict.side === 'local'
+                    ? 'Conflict · Local'
+                    : 'Conflict · Cloud'
+                  : conflict.reason === 'deleted_remotely'
+                    ? 'Conflict · Kept local edit'
+                    : 'Conflict · Kept cloud edit'}
+              </span>
+              <button
+                type="button"
+                className="conflict-keep-btn"
+                data-testid={`resolve-conflict-${item.id}`}
+                onClick={() => void resolveConflictItem(item.id)}
+              >
+                Keep
+              </button>
+            </div>
+          )}
+        </div>
 
         {item.hasPhoto && (
           <button
@@ -1021,7 +1190,7 @@ export function App() {
             </span>
           </button>
         )}
-      </div>
+      </SwipeableItemRow>
     );
   };
 
@@ -1049,27 +1218,28 @@ export function App() {
         <div className="controls">
           <button
             type="button"
-            className={`state-pill${!online ? ' off' : conflictCount > 0 ? ' conflict' : pendingCount > 0 ? ' pending' : ''}`}
+            className={`state-pill${!online ? ' off' : activeConflictCount > 0 ? ' conflict' : totalPendingChanges > 0 ? ' pending' : ''}`}
             aria-live="polite"
+            aria-label="Sync with cloud"
+            disabled={syncing}
             data-testid="sync-status-btn"
-            onClick={() => {
-              if (conflictCount > 0) {
-                const c = queuedOps.find((o) => o.state === 'conflict');
-                if (c) setActiveConflict(c);
-              } else if (online) {
-                runSyncCheck();
-              }
-            }}
+            onClick={() => void handleManualSync()}
           >
-            {!online ? <CloudOff size={18} /> : <Cloud size={18} />}
+            {!online ? (
+              <CloudOff size={18} />
+            ) : (
+              <RefreshCw size={17} className={syncing ? 'spin' : undefined} />
+            )}
             <span>
-              {!online
-                ? 'Offline'
-                : conflictCount > 0
-                  ? `${conflictCount} conflict`
-                  : pendingCount > 0
-                    ? `${pendingCount} pending`
-                    : 'Synced'}
+              {syncing
+                ? 'Syncing…'
+                : !online
+                  ? totalPendingChanges > 0
+                    ? `Offline (${totalPendingChanges})`
+                    : 'Offline'
+                  : totalPendingChanges > 0
+                    ? `Sync (${totalPendingChanges})`
+                    : 'Sync'}
             </span>
           </button>
 
@@ -1112,15 +1282,29 @@ export function App() {
         <main className="main-col">
           {!online && (
             <div className="banner warn-box" role="status" data-testid="offline-banner">
-              <span>Offline · Changes will sync when you’re back online.</span>
+              <span>Offline · Changes are saved locally. Tap Sync when you’re back online.</span>
             </div>
           )}
-          {syncErrorBanner && online && (
-            <div className="banner warn-box" role="status">
-              <span>{syncErrorBanner}</span>
-              <button type="button" className="btn secondary" onClick={() => runSyncCheck()}>
-                Retry
-              </button>
+          {syncBanner && (
+            <div
+              className={`banner ${syncBanner.kind === 'warn' ? 'warn-box' : 'pale-box'}`}
+              role="status"
+              data-testid="sync-banner"
+            >
+              <span>{syncBanner.text}</span>
+              {syncBanner.kind === 'warn' && online && (
+                <button type="button" className="btn secondary" onClick={() => void handleManualSync()}>
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
+          {activeConflictCount > 0 && (
+            <div className="banner warn-box" role="status" data-testid="conflict-banner">
+              <span>
+                {activeConflictCount} {activeConflictCount === 1 ? 'item has' : 'items have'} sync
+                conflicts. Both versions were kept — swipe to delete extras or tap Keep.
+              </span>
             </div>
           )}
           {swUpdateWaiting && (
@@ -1129,7 +1313,7 @@ export function App() {
               <button
                 type="button"
                 className="btn primary"
-                disabled={pendingCount > 0 || quickInput.trim().length > 0}
+                disabled={totalPendingChanges > 0 || quickInput.trim().length > 0}
                 onClick={() => {
                   swUpdateWaiting.postMessage({ type: 'SKIP_WAITING' });
                   window.location.reload();
@@ -1217,7 +1401,6 @@ export function App() {
                     type="button"
                     className="primary add-btn"
                     aria-label="Add item"
-                    disabled={!online}
                     data-testid="quick-add-btn"
                     onClick={handleQuickAddSubmit}
                   >
@@ -1225,8 +1408,7 @@ export function App() {
                   </button>
                   <textarea
                     value={quickInput}
-                    disabled={!online}
-                    placeholder={online ? 'Add an item…' : 'Connect to add items…'}
+                    placeholder="Add an item…"
                     aria-label="Add an item"
                     data-testid="quick-add-input"
                     onCompositionStart={() => setComposing(true)}
@@ -1248,20 +1430,24 @@ export function App() {
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
                       e.target.value = '';
-                      if (!file || !activeList) return;
+                      if (!file || !activeList || !online) return;
                       try {
                         const compressed = await compressPhotoFile(file);
                         const fd = new FormData();
                         fd.append('id', generateId('itm'));
                         fd.append('name', quickInput.trim());
                         fd.append('photo', compressed.blob, 'photo.webp');
-                        await api.request(`/api/v1/lists/${activeList.id}/items/photo`, {
-                          method: 'POST',
-                          rawBody: fd,
-                        });
+                        const { data } = await api.request<{ item: ItemDto }>(
+                          `/api/v1/lists/${activeList.id}/items/photo`,
+                          {
+                            method: 'POST',
+                            rawBody: fd,
+                          },
+                        );
                         setQuickInput('');
-                        await openList(activeList.id);
-                        await fetchDirectory(cachePartition);
+                        await commitLocalMutation([...activeList.items, data.item], {
+                          incrementPending: false,
+                        });
                       } catch (err) {
                         setVoiceBanner(err instanceof Error ? err.message : 'Photo upload failed.');
                       }
@@ -1279,7 +1465,6 @@ export function App() {
                     <button
                       type="button"
                       aria-label={voiceActive ? 'Stop voice dictation' : 'Voice dictation'}
-                      disabled={!online}
                       onClick={() => {
                         if (voiceActive) {
                           voiceSessionRef.current?.stop();
@@ -1316,9 +1501,12 @@ export function App() {
                 <button
                   type="button"
                   className="finish-btn"
-                  disabled={!online || queuedOps.length > 0 || progress.total === 0}
+                  disabled={progress.total === 0}
                   data-testid="finish-shopping-btn"
-                  onClick={openFinishPreview}
+                  onClick={() => {
+                    setFinishError('');
+                    setFinishModalOpen(true);
+                  }}
                 >
                   <Flag size={18} /> Finish shopping
                 </button>
@@ -1422,7 +1610,7 @@ export function App() {
 
       <QuantityEditorModal
         item={qtyEditItem}
-        offline={!online}
+        offline={false}
         onClose={() => setQtyEditItem(null)}
         onSave={async (bought, unavailable) => {
           if (!qtyEditItem) return;
@@ -1433,37 +1621,10 @@ export function App() {
       <FinishShoppingModal
         open={finishModalOpen}
         preview={finishPreview}
-        stale={finishStale}
         busy={finishBusy}
         error={finishError}
         onClose={() => setFinishModalOpen(false)}
-        onRefresh={openFinishPreview}
-        onConfirm={async () => {
-          if (!activeList || !finishPreview) return;
-          setFinishBusy(true);
-          setFinishError('');
-          try {
-            await api.request(`/api/v1/lists/${activeList.id}/finish`, {
-              method: 'POST',
-              idempotencyKey: finishKeyRef.current,
-              body: {
-                expectedRevision: finishPreview.revision,
-                round: finishPreview.round,
-              },
-            });
-            setFinishModalOpen(false);
-            await openList(activeList.id);
-            await fetchDirectory(cachePartition);
-          } catch (err) {
-            if (err instanceof ApiClientError && err.status === 409) {
-              setFinishStale(true);
-            } else {
-              setFinishError(err instanceof Error ? err.message : 'Couldn’t finish shopping.');
-            }
-          } finally {
-            setFinishBusy(false);
-          }
-        }}
+        onConfirm={handleConfirmFinish}
       />
 
       <EditItemModal
@@ -1482,39 +1643,74 @@ export function App() {
         onClose={() => setEditItem(null)}
         onSave={async (payload) => {
           if (!activeList || !editItem) return;
-          await api.request(`/api/v1/lists/${activeList.id}/items/${editItem.id}`, {
-            method: 'PATCH',
-            body: {
-              baseItemRevision: editItem.revision,
-              round: activeList.round,
-              ...payload,
-            },
-          });
-          await openList(activeList.id);
+          const nextQty = payload.quantity;
+          let nextBought: string | null = editItem.bought;
+          let nextChecked = editItem.checked;
+
+          if (nextQty === null) {
+            nextBought = null;
+            nextChecked = payload.adjustedChecked ?? (editItem.quantity === null ? editItem.checked : false);
+          } else {
+            nextChecked = false;
+            const targetParsed = parseQuantityToMilli(nextQty);
+            const curBoughtParsed =
+              editItem.bought !== null
+                ? parseQuantityToMilli(editItem.bought, { allowZero: true })
+                : { ok: true as const, value: 0 };
+            if (targetParsed.ok && curBoughtParsed.ok) {
+              const clamped = Math.min(curBoughtParsed.value, targetParsed.value);
+              nextBought = formatMilli(clamped);
+            } else {
+              nextBought = '0';
+            }
+          }
+
+          const purchasedNow = nextQty === null ? nextChecked : nextBought === nextQty;
+          const nextUnavailable = purchasedNow ? false : editItem.unavailable;
+
+          const updatedItems = activeList.items.map((i) =>
+            i.id === editItem.id
+              ? {
+                  ...i,
+                  name: payload.name,
+                  isUntitled: false,
+                  note: payload.note,
+                  quantity: nextQty,
+                  unit: payload.unit,
+                  bought: nextBought,
+                  checked: nextChecked,
+                  unavailable: nextUnavailable,
+                }
+              : i,
+          );
+
+          // Editing an item resolves any conflict marker on it
+          const nextConflicts = { ...activeConflicts };
+          delete nextConflicts[editItem.id];
+
+          await commitLocalMutation(updatedItems, { conflicts: nextConflicts });
         }}
         onDelete={async () => {
-          if (!activeList || !editItem) return;
-          await api.request(`/api/v1/lists/${activeList.id}/items/${editItem.id}`, {
-            method: 'DELETE',
-          });
-          await openList(activeList.id);
-          await fetchDirectory(cachePartition);
+          if (!editItem) return;
+          await handleDeleteItem(editItem.id);
         }}
         onUploadPhoto={async (file) => {
           if (!activeList || !editItem) return;
+          if (!online) throw new Error('Connect to the internet to upload photos.');
           const compressed = await compressPhotoFile(file);
           await api.request(`/api/v1/lists/${activeList.id}/items/${editItem.id}/photo`, {
             method: 'PUT',
             rawBody: compressed.blob,
           });
-          await openList(activeList.id);
+          await openList(activeList.id, { forceRemote: true });
         }}
         onRemovePhoto={async () => {
           if (!activeList || !editItem) return;
+          if (!online) throw new Error('Connect to the internet to remove photos.');
           await api.request(`/api/v1/lists/${activeList.id}/items/${editItem.id}/photo`, {
             method: 'DELETE',
           });
-          await openList(activeList.id);
+          await openList(activeList.id, { forceRemote: true });
         }}
         onToggleUnavailable={async (next) => {
           if (!editItem) return;
@@ -1543,20 +1739,29 @@ export function App() {
         onEditExisting={(item) => setEditItem(item)}
         onConfirm={async (items) => {
           if (!activeList) return;
-          await api.request(`/api/v1/lists/${activeList.id}/items/batch`, {
-            method: 'POST',
-            body: {
-              items: items.map((i) => ({
-                id: generateId('itm'),
-                name: i.name,
-                quantity: i.quantity,
-                unit: i.unit,
-              })),
-            },
+          let nextPos = activeList.items.reduce((m, i) => Math.max(m, i.position), 0) + 1000;
+          const created: ItemDto[] = items.map((i) => {
+            const pos = nextPos;
+            nextPos += 1000;
+            return {
+              id: generateId('itm'),
+              listId: activeList.id,
+              name: i.name,
+              isUntitled: false,
+              note: null,
+              unit: i.unit,
+              quantity: i.quantity,
+              bought: i.quantity !== null ? '0' : null,
+              checked: false,
+              unavailable: false,
+              position: pos,
+              revision: 1,
+              hasPhoto: false,
+              photoRevision: null,
+            };
           });
           setQuickInput('');
-          await openList(activeList.id);
-          await fetchDirectory(cachePartition);
+          await commitLocalMutation([...activeList.items, ...created]);
         }}
       />
 
@@ -1574,7 +1779,7 @@ export function App() {
             },
           });
           await fetchDirectory(cachePartition);
-          await openList(data.id);
+          await openList(data.id, { forceRemote: true });
         }}
       />
 
@@ -1594,7 +1799,7 @@ export function App() {
             },
           });
           await fetchDirectory(cachePartition);
-          await openList(activeList.id);
+          await openList(activeList.id, { forceRemote: true });
         }}
         onDuplicate={async ({ name }) => {
           if (!activeList) return;
@@ -1610,16 +1815,11 @@ export function App() {
             },
           );
           await fetchDirectory(cachePartition);
-          await openList(data.id);
+          await openList(data.id, { forceRemote: true });
         }}
         onClear={async () => {
           if (!activeList) return;
-          await api.request(`/api/v1/lists/${activeList.id}/clear`, {
-            method: 'POST',
-            body: { expectedRevision: activeList.revision, round: activeList.round },
-          });
-          await openList(activeList.id);
-          await fetchDirectory(cachePartition);
+          await commitLocalMutation([], { bumpedRound: true, conflicts: {} });
         }}
         onDelete={async () => {
           if (!activeList) return;
@@ -1640,51 +1840,10 @@ export function App() {
         }}
       />
 
-      <ConflictModal
-        op={activeConflict}
-        itemName={activeList?.items.find((i) => i.id === activeConflict?.itemId)?.name ?? 'Item'}
-        onClose={() => setActiveConflict(null)}
-        onUseLatest={async () => {
-          if (!activeConflict) return;
-          await removeQueuedOp(activeConflict.opId);
-          setActiveConflict(null);
-          const rem = await loadQueuedOps(cachePartition);
-          setQueuedOps(rem);
-          if (activeListId) await openList(activeListId);
-        }}
-        onKeepMine={async () => {
-          if (!activeConflict || !activeConflict.conflictServerItem) return;
-          const srv = activeConflict.conflictServerItem;
-          const { data: freshList } = await api.request<ListSnapshotDto>(
-            `/api/v1/lists/${activeConflict.listId}`,
-          );
-          await api.request(
-            `/api/v1/lists/${activeConflict.listId}/items/${activeConflict.itemId}/progress`,
-            {
-              method: 'PUT',
-              idempotencyKey: generateId('res'),
-              body: {
-                baseItemRevision: srv.revision,
-                round: freshList.round,
-                ...(activeConflict.desiredBought !== null
-                  ? { bought: formatMilli(activeConflict.desiredBought) }
-                  : { checked: !!activeConflict.desiredChecked }),
-                offlineReplay: true,
-              },
-            },
-          );
-          await removeQueuedOp(activeConflict.opId);
-          setActiveConflict(null);
-          const rem = await loadQueuedOps(cachePartition);
-          setQueuedOps(rem);
-          if (activeListId) await openList(activeListId);
-        }}
-      />
-
       <SettingsModal
         open={settingsOpen}
         offline={!online}
-        pendingCount={pendingCount}
+        pendingCount={totalPendingChanges}
         wakeLockEnabled={wakeLockEnabled}
         defaultRetentionDays={defaultRetentionDays}
         directory={directory}
@@ -1712,7 +1871,7 @@ export function App() {
             await refreshPreSessionState();
           }
           await clearAllOfflineData().catch(() => undefined);
-          setQueuedOps([]);
+          setSyncStates({});
           setDirectory([]);
           setActiveList(null);
           setActiveListId(null);
@@ -1723,9 +1882,9 @@ export function App() {
         onDataChanged={async () => {
           const lists = await fetchDirectory(cachePartition);
           if (activeListId && lists.some((l) => l.id === activeListId)) {
-            await openList(activeListId);
+            await openList(activeListId, { forceRemote: true });
           } else if (lists[0]) {
-            await openList(lists[0].id);
+            await openList(lists[0].id, { forceRemote: true });
           } else {
             setActiveList(null);
             setActiveListId(null);
@@ -1735,7 +1894,7 @@ export function App() {
           revokeAllPhotos();
           await clearAllOfflineData().catch(() => undefined);
           await refreshPreSessionState();
-          setQueuedOps([]);
+          setSyncStates({});
           setDirectory([]);
           setActiveList(null);
           setActiveListId(null);

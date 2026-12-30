@@ -29,8 +29,13 @@ async function openNewListModal(page: Page) {
   await page.locator('[data-testid="mobile-lists-sheet"] [data-testid="new-list-btn"]').click();
 }
 
+async function triggerManualSync(page: Page) {
+  await page.getByTestId('sync-status-btn').click();
+  await expect(page.getByTestId('sync-status-btn')).toHaveText('Sync', { timeout: 15_000 });
+}
+
 test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
-  test('Full shopping lifecycle: direct ACCESS_PASSCODE unlock, batch add, partial purchase + unavailable, Undo, Finish Shopping, direct Settings, offline sync & no overflow', async ({
+  test('Full shopping lifecycle: local-first editing, manual Sync, Finish Shopping (clear untouched + keep unavailable), Swipe-to-Delete, Conflict auto-merge & no overflow', async ({
     page,
   }, testInfo) => {
     await ensureLoggedIn(page);
@@ -48,7 +53,7 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
     await page.getByTestId('create-list-submit').click();
     await expect(page.getByTestId('active-list-title')).toHaveText(listName);
 
-    // 2. Batch add items including Chinese + English + quantity/unit parsing
+    // 2. Batch add items locally (no auto-sync; Sync button shows pending count)
     await page.getByTestId('quick-add-input').fill('3 bottles of milk, 12 eggs，500g beef\nBread');
     await page.getByTestId('quick-add-btn').click();
     await page.getByTestId('batch-preview-modal').waitFor({ state: 'visible' });
@@ -58,6 +63,7 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
     await expect(page.getByTestId('to-buy-group')).toContainText('eggs');
     await expect(page.getByTestId('to-buy-group')).toContainText('beef');
     await expect(page.getByTestId('to-buy-group')).toContainText('Bread');
+    await expect(page.getByTestId('sync-status-btn')).toContainText('Sync (');
 
     const overflowWithItems = await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth + 1,
@@ -83,7 +89,7 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
     await expect(milkRow).toContainText('2 / 3');
     await expect(milkRow).toContainText('Unavailable');
 
-    // 5. Tick eggs and Bread to complete
+    // 5. Tick eggs and Bread to complete (leave beef untouched!)
     const eggsRow = page.locator('[data-testid^="item-row-"]', { hasText: 'eggs' });
     await eggsRow.locator('[data-testid^="tick-"]').click();
     const breadRow = page.locator('[data-testid^="item-row-"]', { hasText: 'Bread' });
@@ -93,11 +99,13 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
     await expect(page.getByTestId('purchased-group')).toContainText('eggs');
     await expect(page.getByTestId('purchased-group')).toContainText('Bread');
 
-    // 6. Finish shopping -> eggs & Bread removed, milk stays with 1 bottle left & unavailable cleared
+    // 6. Finish shopping -> eggs, Bread, AND untouched beef are cleared as bought;
+    //    unavailable milk stays with 1 bottle left & unavailable reset
     await page.getByTestId('finish-shopping-btn').click();
     await page.getByTestId('finish-modal').waitFor({ state: 'visible' });
-    await expect(page.getByTestId('finish-modal')).toContainText('2 bought');
-    await expect(page.getByTestId('finish-modal')).toContainText('2 remaining');
+    await expect(page.getByTestId('finish-modal')).toContainText('3 items');
+    await expect(page.getByTestId('finish-modal')).toContainText('1 item');
+    await expect(page.getByTestId('finish-clear-unavailable-checkbox')).toBeVisible();
     await page.getByTestId('confirm-finish-btn').click();
 
     await expect(page.getByTestId('to-buy-group')).toContainText('milk');
@@ -105,10 +113,83 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
     await expect(page.getByTestId('to-buy-group')).not.toContainText('Unavailable');
     await expect(page.getByTestId('to-buy-group')).not.toContainText('eggs');
     await expect(page.getByTestId('to-buy-group')).not.toContainText('Bread');
+    await expect(page.getByTestId('to-buy-group')).not.toContainText('beef');
 
-    // 7. Desktop: verify simplified single-role Settings, Sign out -> immediate Sign in without reload,
-    //    and automatic 403 stale-CSRF recovery (simulating ACCESS_PASSCODE rotation in an iOS PWA)
+    // 6b. Finish shopping when NOTHING is ticked or unavailable -> button is ENABLED and clears list!
+    await page.getByTestId('finish-shopping-btn').click();
+    await page.getByTestId('finish-modal').waitFor({ state: 'visible' });
+    await expect(page.getByTestId('confirm-finish-btn')).toBeEnabled();
+    await page.getByTestId('confirm-finish-btn').click();
+    await expect(page.getByTestId('list-progress-summary')).toHaveText('Empty list');
+
+    // Add Yogurt and manually Sync to Cloudflare D1
+    await page.getByTestId('quick-add-input').fill('Yogurt');
+    await page.getByTestId('quick-add-btn').click();
+    await expect(page.getByTestId('to-buy-group')).toContainText('Yogurt');
+    await triggerManualSync(page);
+
+    // 7. Desktop: Conflict auto-merge (both versions kept & highlighted, deleting one clears partner)
+    //    + Sign out -> immediate Sign in with 403 stale-CSRF recovery
     if (testInfo.project.name === 'desktop') {
+      // Simulate another device editing Yogurt -> "Greek Yogurt" on the server
+      await page.evaluate(async () => {
+        const boot = await (await fetch('/api/v1/bootstrap')).json();
+        const dir = await (await fetch('/api/v1/lists')).json();
+        const targetList = dir.lists.find((l: any) => l.name.startsWith('Shop desktop'));
+        const snap = await (await fetch(`/api/v1/lists/${targetList.id}`)).json();
+        const yogurt = snap.items.find((i: any) => i.name === 'Yogurt');
+        await fetch(`/api/v1/lists/${targetList.id}/sync`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-CSRF-Token': boot.csrfToken,
+          },
+          body: JSON.stringify({
+            expectedRevision: snap.revision,
+            creates: [],
+            updates: [
+              {
+                id: yogurt.id,
+                name: 'Greek Yogurt',
+                note: null,
+                quantity: null,
+                unit: null,
+                bought: null,
+                checked: false,
+                unavailable: false,
+              },
+            ],
+            deletes: [],
+          }),
+        });
+      });
+
+      // Meanwhile, locally edit Yogurt -> "Berry Yogurt"
+      const yogurtRow = page.locator('[data-testid^="item-row-"]', { hasText: 'Yogurt' });
+      await yogurtRow.locator('[data-testid^="edit-trigger-"]').click();
+      await page.getByTestId('edit-item-modal').waitFor({ state: 'visible' });
+      await page.getByTestId('edit-item-name').fill('Berry Yogurt');
+      await page.getByTestId('save-item-btn').click();
+      await expect(page.getByTestId('to-buy-group')).toContainText('Berry Yogurt');
+
+      // Click manual Sync -> auto-merge keeps BOTH versions and highlights both!
+      await triggerManualSync(page);
+      await expect(page.getByTestId('conflict-banner')).toBeVisible();
+      await expect(page.getByTestId('to-buy-group')).toContainText('Greek Yogurt');
+      await expect(page.getByTestId('to-buy-group')).toContainText('Berry Yogurt');
+      await expect(page.locator('[data-testid^="conflict-badge-"]')).toHaveCount(2);
+
+      // Delete Berry Yogurt via Edit modal -> partner Greek Yogurt conflict highlight clears!
+      const berryRow = page.locator('[data-testid^="item-row-"]', { hasText: 'Berry Yogurt' });
+      await berryRow.locator('[data-testid^="edit-trigger-"]').click();
+      await page.getByTestId('edit-item-modal').waitFor({ state: 'visible' });
+      await page.getByTestId('edit-item-modal').getByRole('button', { name: 'Delete item' }).click();
+      await page.getByTestId('edit-item-modal').getByRole('button', { name: 'Delete', exact: true }).click();
+      await expect(page.getByTestId('to-buy-group')).not.toContainText('Berry Yogurt');
+      await expect(page.getByTestId('conflict-banner')).toHaveCount(0);
+      await triggerManualSync(page);
+
+      // Settings + Sign out + 403 stale-CSRF recovery
       await page.getByTestId('settings-btn').click();
       await page.getByTestId('settings-modal').waitFor({ state: 'visible' });
       await expect(page.getByTestId('export-lists-btn')).toBeVisible();
@@ -116,8 +197,6 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
       await page.getByTestId('sign-out-btn').click();
       await page.getByTestId('unlock-passcode-input').waitFor({ state: 'visible' });
 
-      // Simulate ACCESS_PASSCODE rotation while sitting on UnlockScreen: first POST returns 403 stale CSRF,
-      // UnlockScreen must silently refresh /api/v1/bootstrap and retry without requiring a page reload.
       let interceptedOnce = false;
       await page.route('**/api/v1/auth/session', async (route) => {
         if (!interceptedOnce && route.request().method() === 'POST') {
@@ -139,10 +218,10 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
       await page.unroute('**/api/v1/auth/session');
     }
 
-    // 8. Mobile: Unit preset picker in EditItemModal + offline shopping & automatic reconnect sync
+    // 8. Mobile: Unit preset picker + Swipe right-to-left to reveal red Delete button + Offline local edit & manual Sync
     if (testInfo.project.name === 'mobile') {
-      const beefRow = page.locator('[data-testid^="item-row-"]', { hasText: 'beef' });
-      await beefRow.locator('[data-testid^="edit-trigger-"]').click();
+      const yogurtRow = page.locator('[data-testid^="item-row-"]', { hasText: 'Yogurt' });
+      await yogurtRow.locator('[data-testid^="edit-trigger-"]').click();
       await page.getByTestId('edit-item-modal').waitFor({ state: 'visible' });
       await expect(page.getByTestId('unit-picker-toggle')).toBeVisible();
       await page.getByTestId('unit-picker-toggle').click();
@@ -154,16 +233,47 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
       await page.getByTestId('unit-picker-grid').getByRole('option', { name: 'pack', exact: true }).click();
       await expect(page.getByTestId('edit-item-unit')).toHaveValue('pack');
       await page.getByTestId('edit-item-modal').getByRole('button', { name: 'Save changes' }).click();
-      await expect(beefRow).toContainText('pack');
 
+      // Add an item specifically to test swipe-to-delete with confirmation
+      await page.getByTestId('quick-add-input').fill('SwipeMe');
+      await page.getByTestId('quick-add-btn').click();
+      const swipeRow = page.locator('[data-testid^="item-row-"]', { hasText: 'SwipeMe' });
+      await expect(swipeRow).toBeVisible();
+
+      // Simulate right-to-left touch swipe on the item content
+      const content = swipeRow.locator('.swipe-row-content');
+      await content.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        const y = rect.top + rect.height / 2;
+        const startX = rect.right - 20;
+        const endX = startX - 110;
+        const mkTouch = (x: number) =>
+          new Touch({ identifier: 1, target: el, clientX: x, clientY: y, pageX: x, pageY: y });
+        el.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, cancelable: true, touches: [mkTouch(startX)], changedTouches: [mkTouch(startX)] }));
+        el.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, cancelable: true, touches: [mkTouch(endX)], changedTouches: [mkTouch(endX)] }));
+        el.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true, touches: [], changedTouches: [mkTouch(endX)] }));
+      });
+
+      // Row is swiped open, item is NOT deleted yet until red Delete button is tapped
+      await expect(swipeRow).toHaveClass(/swipe-open/);
+      await expect(swipeRow).toContainText('SwipeMe');
+      const deleteBtn = swipeRow.locator('[data-testid^="swipe-delete-btn-"]');
+      await deleteBtn.click();
+      await expect(page.getByTestId('to-buy-group')).not.toContainText('SwipeMe');
+
+      // Offline local editing + manual Sync after reconnect
       await page.context().setOffline(true);
       await page.getByTestId('offline-banner').waitFor({ state: 'visible' });
 
-      await beefRow.locator('[data-testid^="tick-"]').click();
+      await page.getByTestId('quick-add-input').fill('OfflineItem');
+      await page.getByTestId('quick-add-btn').click();
+      await expect(page.getByTestId('to-buy-group')).toContainText('OfflineItem');
       await expect(page.getByTestId('sync-status-btn')).toContainText('Offline');
 
       await page.context().setOffline(false);
-      await expect(page.getByTestId('sync-status-btn')).toContainText('Synced', { timeout: 15_000 });
+      // Should NOT auto-sync; stays pending until user clicks Sync!
+      await expect(page.getByTestId('sync-status-btn')).toContainText('Sync (');
+      await triggerManualSync(page);
     }
   });
 

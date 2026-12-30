@@ -1,13 +1,14 @@
 import type { ListDirectoryEntry, ListSnapshotDto } from '@contracts/index';
-import type { OfflineOpSnapshot } from '@domain/index';
+import type { ConflictMarker, OfflineOpSnapshot } from '@domain/index';
 
 /**
- * Partitioned IndexedDB store for ordinary lists and offline progress outbox (TDD §6.1–6.2).
+ * Partitioned IndexedDB store for local-first ordinary lists, sync baselines,
+ * dirty tracking, and conflict markers.
  * INVARIANT: Private lists, PINs, salts, derived keys, and auth grants MUST NEVER be stored here.
  */
 
 const DB_NAME = 'listcub_offline_v1';
-const DB_VERSION = 1;
+const DB_VERSION = 2;
 
 export interface QueuedProgressOp extends OfflineOpSnapshot {
   partition: string;
@@ -22,6 +23,17 @@ export interface QueuedProgressOp extends OfflineOpSnapshot {
     unavailable: boolean;
   };
   conflictKind?: 'progress' | 'round_or_target';
+}
+
+export interface ListSyncState {
+  key: string; // `${partition}:${listId}`
+  partition: string;
+  listId: string;
+  dirty: boolean;
+  pendingCount: number;
+  bumpedRound: boolean;
+  conflicts: Record<string, ConflictMarker>;
+  updatedAt: number;
 }
 
 interface StoredMeta {
@@ -51,6 +63,14 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains('queue')) {
         const store = db.createObjectStore('queue', { keyPath: 'opId' });
+        store.createIndex('by_partition', 'partition', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('baselines')) {
+        const store = db.createObjectStore('baselines', { keyPath: 'key' });
+        store.createIndex('by_partition', 'partition', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('sync_state')) {
+        const store = db.createObjectStore('sync_state', { keyPath: 'key' });
         store.createIndex('by_partition', 'partition', { unique: false });
       }
     };
@@ -135,11 +155,175 @@ export async function loadOrdinaryListSnapshot(
   }
 }
 
-export async function deleteOrdinaryListSnapshot(partition: string, listId: string): Promise<void> {
+export async function loadBaselineSnapshot(
+  partition: string,
+  listId: string,
+): Promise<ListSnapshotDto | null> {
   const db = await openDb();
   try {
-    const tx = db.transaction('lists', 'readwrite');
-    tx.objectStore('lists').delete(`${partition}:${listId}`);
+    const tx = db.transaction('baselines', 'readonly');
+    const row = (await reqPromise(tx.objectStore('baselines').get(`${partition}:${listId}`))) as
+      | StoredListRecord
+      | undefined;
+    return row?.snapshot ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadListSyncState(
+  partition: string,
+  listId: string,
+): Promise<ListSyncState | null> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction('sync_state', 'readonly');
+    const row = (await reqPromise(tx.objectStore('sync_state').get(`${partition}:${listId}`))) as
+      | ListSyncState
+      | undefined;
+    return row ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadAllSyncStates(partition: string): Promise<ListSyncState[]> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction('sync_state', 'readonly');
+    const rows = (await reqPromise(
+      tx.objectStore('sync_state').index('by_partition').getAll(partition),
+    )) as ListSyncState[];
+    return rows;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Atomically save a local edit to `lists` and mark `sync_state` dirty.
+ */
+export async function saveLocalListEdit(
+  partition: string,
+  updatedSnapshot: ListSnapshotDto,
+  options: {
+    incrementPending?: boolean;
+    bumpedRound?: boolean;
+    conflicts?: Record<string, ConflictMarker>;
+  } = {},
+): Promise<ListSyncState> {
+  const db = await openDb();
+  const key = `${partition}:${updatedSnapshot.id}`;
+  try {
+    const tx = db.transaction(['lists', 'sync_state'], 'readwrite');
+    tx.objectStore('lists').put({
+      key,
+      partition,
+      listId: updatedSnapshot.id,
+      snapshot: updatedSnapshot,
+      savedAt: Date.now(),
+    } satisfies StoredListRecord);
+
+    const syncStore = tx.objectStore('sync_state');
+    const existing = (await reqPromise(syncStore.get(key))) as ListSyncState | undefined;
+    const nextState: ListSyncState = {
+      key,
+      partition,
+      listId: updatedSnapshot.id,
+      dirty: true,
+      pendingCount: (existing?.pendingCount ?? 0) + (options.incrementPending === false ? 0 : 1),
+      bumpedRound: (existing?.bumpedRound ?? false) || !!options.bumpedRound,
+      conflicts: options.conflicts ?? existing?.conflicts ?? {},
+      updatedAt: Date.now(),
+    };
+    syncStore.put(nextState);
+    await txDone(tx);
+    return nextState;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Atomically persist the authoritative server snapshot after Sync (or initial fetch),
+ * updating both `lists` and `baselines` and clearing the dirty flag.
+ */
+export async function commitSyncedList(
+  partition: string,
+  serverSnapshot: ListSnapshotDto,
+  conflicts: Record<string, ConflictMarker>,
+): Promise<ListSyncState> {
+  const db = await openDb();
+  const key = `${partition}:${serverSnapshot.id}`;
+  const now = Date.now();
+  try {
+    const tx = db.transaction(['lists', 'baselines', 'sync_state'], 'readwrite');
+    const rec: StoredListRecord = {
+      key,
+      partition,
+      listId: serverSnapshot.id,
+      snapshot: serverSnapshot,
+      savedAt: now,
+    };
+    tx.objectStore('lists').put(rec);
+    tx.objectStore('baselines').put(rec);
+
+    const nextState: ListSyncState = {
+      key,
+      partition,
+      listId: serverSnapshot.id,
+      dirty: false,
+      pendingCount: 0,
+      bumpedRound: false,
+      conflicts,
+      updatedAt: now,
+    };
+    tx.objectStore('sync_state').put(nextState);
+    await txDone(tx);
+    return nextState;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Update only the conflict markers for a list (e.g., when user clicks Keep on a conflict item).
+ */
+export async function updateListConflicts(
+  partition: string,
+  listId: string,
+  conflicts: Record<string, ConflictMarker>,
+): Promise<void> {
+  const db = await openDb();
+  const key = `${partition}:${listId}`;
+  try {
+    const tx = db.transaction('sync_state', 'readwrite');
+    const store = tx.objectStore('sync_state');
+    const existing = (await reqPromise(store.get(key))) as ListSyncState | undefined;
+    store.put({
+      key,
+      partition,
+      listId,
+      dirty: existing?.dirty ?? false,
+      pendingCount: existing?.pendingCount ?? 0,
+      bumpedRound: existing?.bumpedRound ?? false,
+      conflicts,
+      updatedAt: Date.now(),
+    } satisfies ListSyncState);
+    await txDone(tx);
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteOrdinaryListSnapshot(partition: string, listId: string): Promise<void> {
+  const db = await openDb();
+  const key = `${partition}:${listId}`;
+  try {
+    const tx = db.transaction(['lists', 'baselines', 'sync_state'], 'readwrite');
+    tx.objectStore('lists').delete(key);
+    tx.objectStore('baselines').delete(key);
+    tx.objectStore('sync_state').delete(key);
     await txDone(tx);
   } finally {
     db.close();
@@ -147,8 +331,7 @@ export async function deleteOrdinaryListSnapshot(partition: string, listId: stri
 }
 
 /**
- * Atomically update the cached list snapshot AND enqueue the offline progress op
- * in the same IndexedDB transaction.
+ * Legacy helper preserved for compatibility.
  */
 export async function commitOfflineProgressOp(
   partition: string,
@@ -166,7 +349,6 @@ export async function commitOfflineProgressOp(
       savedAt: Date.now(),
     } satisfies StoredListRecord);
 
-    // Coalesce with an existing unsent 'queued' op for the same item, preserving first baseline
     const queueStore = tx.objectStore('queue');
     const allOps = (await reqPromise(queueStore.index('by_partition').getAll(partition))) as QueuedProgressOp[];
     const existingQueued = allOps.find(
@@ -243,15 +425,17 @@ export async function getMetaValue<T>(key: string): Promise<T | null> {
 }
 
 /**
- * Clears all business data & queued ops for a partition (used on Sign Out or revoked session).
+ * Clears all business data & sync state for all partitions (used on Sign Out or revoked session).
  */
 export async function clearAllOfflineData(): Promise<void> {
   const db = await openDb();
   try {
-    const tx = db.transaction(['meta', 'lists', 'queue'], 'readwrite');
+    const tx = db.transaction(['meta', 'lists', 'queue', 'baselines', 'sync_state'], 'readwrite');
     tx.objectStore('meta').clear();
     tx.objectStore('lists').clear();
     tx.objectStore('queue').clear();
+    tx.objectStore('baselines').clear();
+    tx.objectStore('sync_state').clear();
     await txDone(tx);
   } finally {
     db.close();

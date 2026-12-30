@@ -59,9 +59,9 @@ flowchart TD
 | `src/db/` 与 `migrations/` | Drizzle 模型、SQL、事务检查、迁移 | 所有外部值用绑定参数 |
 | `tests/` | Vitest、D1 集成测试、Playwright 与迁移夹具 | 使用合成数据，禁止提交真实家庭内容 |
 
-### 1.3 权威数据源
+### 1.3 权威数据源与本地优先手动同步
 
-服务端决定权限、有效期、最新版本及购买结果。IndexedDB 是可丢弃快照加待同步意图。页面可先对商品给出即时反馈，但必须区分 `Pending sync`、`Synced`、`Conflict` 和 `Failed`。
+服务端 D1 决定权限、有效期与云端权威版本；客户端 IndexedDB v2 保存当前本地工作快照（`lists`）、上次同步基准快照（`baselines`）及脏状态与冲突标记（`sync_state`）。条目级操作全部先写本地，仅在用户主动点击 **Sync** 时由纯函数三方合并引擎（`src/domain/merge.ts`）计算差异并通过 `POST /api/v1/lists/:id/sync` 原子提交，冲突条目双边保留并颜色标出。
 
 <a id="security"></a>
 

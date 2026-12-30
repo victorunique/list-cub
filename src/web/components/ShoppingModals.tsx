@@ -162,41 +162,50 @@ export function QuantityEditorModal({
 export function FinishShoppingModal({
   open,
   preview,
-  stale,
   busy,
   error,
   onClose,
-  onRefresh,
   onConfirm,
 }: {
   open: boolean;
-  preview: FinishPreviewDto | null;
-  stale: boolean;
+  preview: {
+    removeCount: number;
+    keepCount: number;
+    unavailableCount: number;
+    totalCount: number;
+    partialRemainders: FinishPreviewDto['partialRemainders'];
+  } | null;
   busy: boolean;
   error: string;
   onClose: () => void;
-  onRefresh: () => void;
-  onConfirm: () => void;
+  onConfirm: (clearUnavailable: boolean) => void;
 }) {
+  const [clearUnavailable, setClearUnavailable] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setClearUnavailable(false);
+    }
+  }, [open]);
+
+  const effectiveRemove = preview
+    ? clearUnavailable
+      ? preview.totalCount
+      : preview.removeCount
+    : 0;
+  const effectiveKeep = preview ? (clearUnavailable ? 0 : preview.keepCount) : 0;
+
   return (
     <Modal open={open} title="Finish shopping?" onClose={onClose} testId="finish-modal">
       <div style={{ display: 'grid', gap: 14 }}>
         <p className="small">
-          Remove bought items and keep what you still need. Bought items cannot be restored afterwards.
+          Mark all remaining items as bought and clear them from your list.
+          {preview && preview.unavailableCount > 0
+            ? ' Items marked unavailable stay on your list for next time unless you choose to clear them too.'
+            : ' Cleared items cannot be restored afterwards.'}
         </p>
 
-        {stale && (
-          <div className="warn-box" role="alert">
-            This list has changed. Review it again.
-            <div style={{ marginTop: 8 }}>
-              <button type="button" className="btn secondary" onClick={onRefresh}>
-                Review changes
-              </button>
-            </div>
-          </div>
-        )}
-
-        {error && !stale && (
+        {error && (
           <div className="error-box" role="alert">
             {error}
           </div>
@@ -206,16 +215,16 @@ export function FinishShoppingModal({
           <>
             <div className="pale-box">
               <div className="spread">
-                <span>Remove</span>
-                <strong>{preview.removeCount} bought</strong>
+                <span>Clear as bought</span>
+                <strong>{effectiveRemove} {effectiveRemove === 1 ? 'item' : 'items'}</strong>
               </div>
               <div className="spread" style={{ marginTop: 6 }}>
-                <span>Keep</span>
-                <strong>{preview.keepCount} remaining</strong>
+                <span>Keep for next time</span>
+                <strong>{effectiveKeep} {effectiveKeep === 1 ? 'item' : 'items'}</strong>
               </div>
             </div>
 
-            {preview.partialRemainders.length > 0 && (
+            {!clearUnavailable && preview.partialRemainders.length > 0 && (
               <div style={{ display: 'grid', gap: 6 }}>
                 {preview.partialRemainders.map((p) => (
                   <div className="spread" key={p.itemId} style={{ fontSize: 15 }}>
@@ -229,8 +238,16 @@ export function FinishShoppingModal({
               </div>
             )}
 
-            {!preview.hasChanges && (
-              <p className="small">Nothing has been ticked or marked unavailable yet.</p>
+            {preview.unavailableCount > 0 && (
+              <label className="row" style={{ fontWeight: 700, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={clearUnavailable}
+                  onChange={(e) => setClearUnavailable(e.target.checked)}
+                  data-testid="finish-clear-unavailable-checkbox"
+                />
+                <span>Also clear unavailable items ({preview.unavailableCount})</span>
+              </label>
             )}
           </>
         )}
@@ -242,8 +259,8 @@ export function FinishShoppingModal({
           <button
             type="button"
             className="btn primary fill"
-            disabled={busy || stale || !preview || !preview.hasChanges}
-            onClick={onConfirm}
+            disabled={busy || !preview || preview.totalCount === 0}
+            onClick={() => onConfirm(clearUnavailable)}
             data-testid="confirm-finish-btn"
           >
             {busy ? 'Finishing…' : 'Finish shopping'}

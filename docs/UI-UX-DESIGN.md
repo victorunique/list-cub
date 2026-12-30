@@ -75,28 +75,23 @@
 
 无目标量商品只提供完成和缺货，不出现虚构的 1。小数支持直接修改。输入错误时靠近输入框说明有效范围并保留原输入。进度条只按条目计数，比如 `3 of 8 bought · 5 left`，不能将数量与重量求和。Undo 不是回收站。
 
-### UX-05 · 结束购物
+### UX-05 · 结束购物与滑动删除
 
-`Finish shopping` 放在待购标题旁，点击只打开预览。手机使用底部抽屉，桌面使用居中确认窗。显示将移除的条目数、保留数、部分购买的剩余量及不可恢复说明。完成后缺货重置，无剩余时保留空清单。
+- **移动端/平板端滑动删除**：列表条目支持手指从右向左滑动（类 iOS iMessage / WhatsApp 手势），滑出右侧红色 `Delete` 确认按钮；必须主动点击红色按钮才真正执行删除，点击空白处或滑动其他条目自动收回，避免误删。
+- **`Finish shopping`**：放在待购标题旁，点击打开本地预览弹窗，只要清单非空即可提交（不再因未手动勾选任何条目而禁用）。默认将所有未勾选和部分购买的非缺货条目统一视为已购并清空，仅保留明确标记为 `Unavailable`（缺货）的条目（并重置缺货标记、结转部分购买余量）；当存在缺货条目时，弹窗额外提供 `Also clear unavailable items` 勾选项，允许一次清空整份清单。
 
-- 离线或待同步时禁止提交，给出明确原因。其他设备已改变预览时显示 `This list has changed. Review it again.`，提供 `Review changes`。
-- 清空全部和删除清单均不出现在离店主操作内。选择取消时原清单不变。
-- 重试期间禁用重复提交，后端按幂等请求处理。只有服务端确认后才移除已购项。
+### UX-06 · 本地优先、手动 Sync 与冲突自动合并
 
-### UX-06 · 同步、离线与冲突
+已移除 30 秒后台轮询以及切回前台/重连自动同步。条目级操作（新增、编辑、勾选/改数量、滑动删除、排序、Finish shopping）全部优先写入本机 IndexedDB，仅当用户主动点击顶栏 **Sync** 按钮（以及首次解锁加载）时才与云端 Cloudflare D1 双向同步。
 
 | 状态 | 英文提示 | 操作 |
 | --- | --- | --- |
-| 已同步 | Synced | 状态详情可查看最近同步，正常页面不反复弹出提示 |
-| 待同步 | 2 pending | 保留标记，等待上传 |
-| 断网 | Offline · Changes will sync when you’re back online. | 所有已缓存清单可查看、勾选和改已购数量 |
-| 缓存不可用 | This list isn’t available offline. | 不伪造空清单 |
-| 写入失败 | Couldn’t save this change. | Retry，保留可重试草稿 |
-| 同商品冲突 | This quantity changed on another device. | 显示 On this device 与 On the list，明确选择 Keep mine 或 Use latest |
-| 目标或轮次改变 | Review the new quantity. | 展示最新目标并重新确认，禁止自动相加 |
-| 已删除或权限撤销 | This list is no longer available. | 停止重放，回到可访问页面 |
-
-恢复前台时立即检查，页面可见时默认 30 秒轮询。页面隐藏时不轮询。
+| 待同步 / 可同步 | `Sync` 或 `Sync (N)` | 点击主动执行三方合并同步（上传本地改动 + 拉取云端更新） |
+| 同步中 | `Syncing…` | 图标旋转，防止重复并发请求 |
+| 断网 | `Offline` / `Offline (N)` | 条目级增删改、勾选、滑动删除、Finish shopping 均可离线本地完成 |
+| 同步冲突 | 行内暖色高亮 + `Conflict · Local` / `Conflict · Cloud` 标签 | 自动合并保留两条不丢数据；用户可滑动删除多余项（自动清除配对高亮），或点击 `Keep` / 编辑该条目消除高亮 |
+| 缓存不可用 | `This list isn’t available offline.` | 不伪造空清单 |
+| 同步失败 | `Sync failed: …` | 提供 `Retry`，本地改动安全保留在 IndexedDB |
 
 ### UX-07 · 家庭设置（单角色直达）
 
