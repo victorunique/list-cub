@@ -127,9 +127,9 @@ flowchart TD
 4. 出错后只读复核回执和当前授权。并发相同请求命中同一回执时返回一次成功。版本过旧返回冲突，无权限拒绝，其他错误保持可重试。没有已提交回执时不得猜测成功。
 5. 回执保留 31 天。超过窗口的离线旧命令先对账，禁止直接重发。新增商品和新清单另使用稳定随机实体 ID 防重复。删除后仅保留不可逆请求指纹、随机键及最小时间信息，不保留可还原的清单内容。
 
-### 4.2 Finish Shopping 事务参考
+#### 4.2 Finish Shopping 事务参考
 
-下例是一组独立的参数化语句。每条语句单独 prepare，按顺序交给同一个 `DB.batch()`。命名参数便于阅读和 SQLite 验证，生产代码转换为 D1 的 `?1`、`?2` 等编号绑定。前提是 receipts.accepted 已定义 `INTEGER NOT NULL CHECK (accepted = 1)`。授权摘要来自服务端，不信任客户端传入的身份或时间。
+下例是一组独立的参数化语句。每条语句单独 prepare，按顺序交给同一个 `DB.batch()`。默认清除所有非缺货条目（`unavailable = 0`，将未完成条目统一标为已购清空）并保留缺货条目（`unavailable = 1`，结转部分购买余量并重置缺货标记）；若客户端传入 `clearUnavailable: true`，则直接 `DELETE FROM items WHERE list_id = :list` 清空全部条目。
 
 ```sql
 INSERT INTO receipts(request_id, request_hash, scope_id, accepted, committed_at)
@@ -141,25 +141,19 @@ SELECT :key, :fingerprint, :list, EXISTS (
   WHERE l.id = :list AND l.revision = :expected AND l.round = :round
     AND s.revoked_at IS NULL AND s.expires_at > :now
     AND (l.expires_at IS NULL OR l.expires_at > :now)
-    AND (l.privacy = 'ordinary' OR EXISTS (
-      SELECT 1 FROM grants AS g
-      JOIN list_pins AS p ON p.list_id = g.list_id AND p.pin_rev = g.pin_rev
-      WHERE g.digest = :grant AND g.scope = 'list' AND g.session_hash = s.token_hash
-        AND g.list_id = l.id AND g.used_at IS NULL AND g.expires_at > :now
-    ))
     AND EXISTS (
       SELECT 1 FROM items AS i WHERE i.list_id = l.id
-        AND (i.checked = 1 OR i.bought > 0 OR i.unavailable = 1)
     )
 ), :now;
 
+-- 默认（clearUnavailable = false）：清空所有非缺货条目，保留缺货条目并结转余量
 DELETE FROM items
-WHERE list_id = :list
-  AND ((target IS NULL AND checked = 1) OR (target IS NOT NULL AND bought = target));
+WHERE list_id = :list AND unavailable = 0;
 
 UPDATE items
-SET target = target - bought, bought = 0, unavailable = 0, revision = revision + 1
-WHERE list_id = :list AND (bought > 0 OR unavailable = 1);
+SET target = CASE WHEN target IS NOT NULL THEN target - bought ELSE NULL END,
+    bought = 0, unavailable = 0, revision = revision + 1
+WHERE list_id = :list AND unavailable = 1;
 
 UPDATE lists
 SET revision = revision + 1, round = round + 1, modified_at = :now,
@@ -167,49 +161,37 @@ SET revision = revision + 1, round = round + 1, modified_at = :now,
                       ELSE :now + retention_days * 86400 END
 WHERE id = :list;
 
-UPDATE instance SET public_rev = public_rev + 1
-WHERE id = 1 AND EXISTS (
-  SELECT 1 FROM lists WHERE id = :list AND privacy = 'ordinary'
-);
+UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1;
 ```
 
-- 先删除买齐项，再更新剩余项，防止目标量被减到零。无数量的缺货项在 SQLite 中仍保留 NULL 目标，缺货标记归零。照片通过外键随买齐项删除。
-- 预览若无变化，直接返回 `no_change`。并发导致条件失效时整批回滚，重新查询后区分权限、过期、版本冲突及无需变更。预览后出现新版本，必须重新确认。
-- 所有语句绑定相同的服务端时间。在生产实现中，事务检查时重新取服务端时间或使用数据库时间，避免请求排队期间持有过期授权。
+- 只要清单存在任意条目即可提交 Finish Shopping，不再要求必须先手动勾选。照片通过外键随清空条目级联删除。
+- 并发导致条件失效时整批回滚，重新查询后区分权限、过期与版本冲突。
 
 <a id="api"></a>
 
 ## 5. API 合约
 
-所有路径前缀为 `/api/v1`。除公开初始化、登录及受限恢复外均要求会话。私密资源额外使用内存中的 `X-List-Grant`。管理动作带 `X-Admin-Grant`。写请求携带 CSRF 令牌，业务写命令携带幂等键。变更现有资源还需在请求体提交相应版本和轮次。凭据及授权值禁止进入 URL。
+所有路径前缀为 `/api/v1`。除公开初始化、登录外均要求会话。写请求携带 CSRF 令牌，幂等写命令携带 `Idempotency-Key`。变更现有资源在请求体提交相应版本和轮次。凭据及授权值禁止进入 URL。
 
 | 方法与路径 | 输入或前置条件 | 成功结果 |
 | --- | --- | --- |
-| GET /bootstrap | 不含清单数据 | 初始化状态、登录状态、预会话 CSRF 材料 |
-| POST /auth/parameters | 指定用途，清单用途另需登录 | 当前盐和固定派生版本，限流 |
-| POST /setup | 令牌、两套凭据、恢复码绑定 | 201，初始化完成，随后正常登录 |
-| POST /auth/session | 日常验证材料 | 设置会话 Cookie，返回非敏感缓存分区标识和期限 |
-| POST /auth/lock、/auth/logout | 当前会话 | 204，撤销当前会话 |
-| POST /admin/verify、/admin/confirm | 管理凭据、指定动作和目标 | 短期授权或单次确认授权 |
-| POST /auth/reset-access、/auth/recover-admin | 管理验证或恢复码及新凭据 | 204，原会话失效 |
-| PATCH /admin/settings | 默认保留期及管理授权 | 新设置，不追溯现有清单 |
-| POST /admin/change-access、/admin/change-admin | 重新验证、校验后的新凭据 | 204，旧授权失效 |
-| POST /admin/revoke-all、/admin/purge | 一次性动作授权，清库需明确确认包含锁定数据 | 撤销会话或删除全部业务清单并刷新业务代数 |
-| GET /sync | 当前会话，可选当前清单及其有效授权 | publicRev、当前可见清单 revision、round、有效期和服务器时间，未变化可返回 304 |
+| GET /bootstrap | 不含清单数据 | 初始化状态、登录状态、预会话 CSRF 材料与只读 `loginThrottle` |
+| POST /auth/session | 限流 + `ACCESS_PASSCODE` | 设置 30 天 HttpOnly 会话 Cookie，返回缓存分区标识和期限 |
+| POST /auth/lock、/auth/logout | 当前会话 + CSRF | 204，锁定或撤销当前会话 |
+| GET /sync | 当前会话，可选 `listId` | 轻量版本检查（保留兼容，前端不再自动轮询） |
 | GET /lists、POST /lists | 目录投影或新建命令 | 清单目录或新建 ID |
-| POST /lists/:id/unlock、/lists/:id/lock | PIN 验证材料或当前授权 | 发放或撤销对应清单临时授权 |
-| GET /lists/:id、PATCH /lists/:id | 授权，修改时带清单版本 | 清单快照或新版本 |
-| POST /lists/:id/duplicate | 原件授权、源版本、目标 ID，私密副本含新凭据 | 新清单 ID |
+| GET /lists/:id、PATCH /lists/:id | 当前会话，修改时带清单版本 | 清单快照或新版本 |
+| POST /lists/:id/sync | 当前会话 + CSRF + `expectedRevision` | **原子应用三方合并后的 `deletes`、`creates`、`updates`、`order` 与可选 `bumpRound`，版本过期返回 `409 ITEM_CHANGED`** |
+| POST /lists/:id/duplicate | 源版本、目标 ID | 新清单 ID |
 | POST /lists/:id/items、/lists/:id/items/batch | 已确认条目及稳定 ID | 创建结果，批次按项报告，重试不重复 |
 | PATCH /lists/:id/items/:item、DELETE /lists/:id/items/:item | 商品版本与轮次 | 更新或删除结果 |
 | PUT /lists/:id/items/:item/progress | 绝对进度、缺货值、商品版本、轮次 | 最新结果或 409 |
 | PUT /lists/:id/order | 清单版本、排序后 ID | 校验集合无重复、无跨清单引用后提交 |
-| GET、PUT、DELETE /lists/:id/items/:item/photo | 权限，上传为压缩后二进制，变更须带版本 | 私有图片流或更新结果 |
-| GET /lists/:id/finish-preview | 清单可见且在线 | 移除数、保留数、revision 和 round |
-| POST /lists/:id/finish、/lists/:id/clear | 已确认版本与轮次 | 原子变更，返回提交标识 |
-| DELETE /lists/:id | 普通访问或额外清单授权，确认版本 | 删除当前清单 |
-| POST /admin/lists/:id/destroy | 仅管理员，绑定锁定目标的一次性授权 | 204，无内容、无解锁令牌 |
-| POST /admin/export、/admin/import/validate、/admin/import | 管理验证，私密导出需逐份验证 | 白名单 JSON、预览或分清单导入结果 |
+| GET、PUT、DELETE /lists/:id/items/:item/photo | 权限，上传为压缩后二进制 | 私有图片流或更新结果 |
+| GET /lists/:id/finish-preview | 当前会话 | 默认清空数（非缺货）、保留数（缺货）、`unavailableCount`、revision 和 round |
+| POST /lists/:id/finish、/lists/:id/clear | 已确认版本、轮次及可选 `clearUnavailable` | 原子变更，返回提交标识 |
+| DELETE /lists/:id | 当前会话，确认版本 | 删除当前清单 |
+| POST /transfer/export、/transfer/import/validate、/transfer/import | 当前会话 + CSRF | 白名单 JSON、预览或分清单导入结果 |
 
 ### 5.1 进度命令示例
 
@@ -240,54 +222,42 @@ WHERE id = 1 AND EXISTS (
 
 <a id="offline"></a>
 
-## 6. 跨设备同步与断网恢复
+## 6. 本地优先、手动 Sync 与冲突自动合并
 
-对应 FR-SYNC-01～03。普通清单允许离线查看、勾选、撤销、调整已购数量。私密清单必须在线。其他命令不排队。
+对应 FR-SYNC-01～03。条目级操作（新增、编辑、勾选/改数量、滑动删除、排序、Finish shopping）全部本地优先写入 IndexedDB v2，不自动轮询或后台上传，仅在用户主动点击顶栏 **Sync** 按钮（及首次解锁加载）时与云端 Cloudflare D1 双向同步。
 
-### 6.1 轮询与缓存
+### 6.1 IndexedDB v2 分区存储与手动同步
 
-- 每个可见、在线且已解锁的客户端每 30 秒检查一次。打开、切换、回前台、联网恢复时立即检查。用一个在途请求和合并标记防止重叠，失败时依次延后至 30、60、120、300 秒并加入小幅随机延迟。
-- 目录版本与当前清单版本合并为一次检查。每次先验证权限和期限再判断 304。目录中普通清单最近到期时间触发本地隐藏和强制刷新，即使 Cron 尚未执行。URL、ETag 和缓存键均不含私密名称或 PIN。
-- 服务工作线程只预缓存版本化静态资源和无数据外壳。`/api/`、照片、导出与凭据请求始终走网络，离线时由页面读取已授权的普通清单快照。
-- IndexedDB 按实例和服务器签发的非敏感分区键隔离。保存普通清单快照、队列、最近普通清单 ID、已知会话和清单截止时间、锁定标记。私密内容、授权令牌、盐与派生凭据不进入这些存储。
-- 页面隐藏时先清除私密视图，撤销图片对象 URL，取消在途请求并递增内存请求代数。迟到响应若代数不符则弃用。处理 pagehide、pageshow 和浏览器前进后退缓存恢复，恢复前先遮蔽并重新校验。
-- 首次离线、存储配额不足或页面数据被清理时告知本机没有可用离线副本。浏览器存储不提供对已控制该设备者的保密保障。
+- **取消后台轮询**：完全移除 30 秒定时轮询及 `online` / `visibilitychange` / `pageshow` 自动同步，显著降低网络依赖与 Cloudflare Workers 请求消耗。
+- **分区存储结构（`DB_VERSION = 2`）**：
+  - `lists`：当前本地工作快照（`ListSnapshotDto`）。
+  - `baselines`：上次成功同步时的云端基准快照（作为三方合并的共同祖先 `base`）。
+  - `sync_state`：记录每份清单的 `dirty` 标志、`pendingCount`、`bumpedRound` 以及持久化的冲突标记表 `conflicts: Record<itemId, ConflictMarker>`。
+- 服务工作线程只预缓存版本化静态资源和无数据外壳。`/api/` 与照片请求始终走网络，离线时由页面直接读取并修改本地 `lists` 快照。
 
-### 6.2 待同步记录
+### 6.2 三方快照合并（`src/domain/merge.ts`）
 
-```json
-{
-  "opId": "op-example-1",
-  "listId": "list-example",
-  "itemId": "item-example",
-  "round": 3,
-  "baseItemRevision": 7,
-  "base": { "target": "3", "bought": "0" },
-  "desired": { "bought": "2" },
-  "state": "queued"
-}
-```
-
-本地快照变更和入队必须在同一次 IndexedDB 事务中完成。尚未发送的同条操作可以保留第一份基线并折叠到最新绝对值。已经发送且结果未知的命令不可修改或换键，新意图排在其后。多个标签通过 IndexedDB 有期限的所有权记录选出重放者，服务端幂等仍是最终保障。
-
-### 6.3 重连顺序
+点击 **Sync** 时对所有脏清单及当前激活清单依次执行 `mergeListSnapshots(base, local, remote)`，原则上**不丢数据**：
 
 ```mermaid
 flowchart TD
-    A["联网恢复"] --> B{"会话与权限有效？"}
-    B -->|"失败"| C["停止上传，锁定或清除失效缓存"]
-    B -->|"有效"| D{"商品存在且轮次一致？"}
-    D -->|"已删除或到期"| E["移除旧副本和失效命令"]
-    D -->|"轮次或目标变化"| F["展示当前需求，重新确认"]
-    D -->|"一致"| G{"比较服务器进度"}
-    G -->|"等于意图"| H["确认完成并出队"]
-    G -->|"基线未变"| I["带版本条件提交"]
-    G -->|"其他改动"| F
-    I -->|"成功"| H
-    I -->|"冲突"| F
+    A["用户点击 Sync"] --> B["GET /api/v1/lists/:id 获取云端 remote"]
+    B --> C{"本地 sync_state.dirty？"}
+    C -->|"否"| D["直接采用 remote 并更新 baseline"]
+    C -->|"是"| E["执行三方合并 mergeListSnapshots(base, local, remote)"]
+    E --> F{"存在并发冲突？"}
+    F -->|"无冲突"| G["生成 creates / updates / deletes / order"]
+    F -->|"双方修改同一条目"| H["保留云端原条目 + 新建本地副本，共享 groupId 并标记颜色"]
+    F -->|"一端删/Finish 另一端修改"| I["保留被修改版本并标记冲突高亮"]
+    G --> J["POST /api/v1/lists/:id/sync（带 expectedRevision）"]
+    H --> J
+    I --> J
+    J -->|"200 成功"| K["原子提交 lists + baselines + conflicts，清零 dirty"]
+    J -->|"409 版本过旧"| B
 ```
 
-网络错误与授权失败必须分开处理。仅网络失败时保留普通清单队列。已撤销会话或已失去权限时清除对应数据。不同商品独立合并，同商品进度冲突展示本机与服务器值，不取最大值、不累加。选择保留服务器值后丢弃本机意图，选择重新提交时基于最新目标和版本创建新命令。待处理队列未清空时禁止结束购物。
+- 冲突条目在 UI 中以暖琥珀色（`Conflict · Local`）与淡红色（`Conflict · Cloud`）标出，并附带一键 `Keep` 按钮；用户点击 `Keep`、编辑该条目或删除配对中的任意一条时，冲突高亮自动消除。
+- 401 会话失效时停止同步，清除本地缓存并返回解锁页；网络失败时保留所有本地改动在 IndexedDB 中，可随时重试 Sync。
 
 <a id="devices"></a>
 
@@ -386,8 +356,8 @@ Cron 默认每 15 分钟运行一次，按 `expires_at` 索引取最早的一小
 
 | 指标 | 设计基线 | 验证方式 |
 | --- | --- | --- |
-| Worker 请求 | 4 台设备各 2 小时、30 秒前台检查约 960 次/天 | 加入照片、前台切换、API、失败重试与其他项目后核对账户每日 100,000 次额度 |
-| D1 行数 | 每轮若读 5 行约 4,800 行/天，实际按扫描统计 | 记录全部 SQL 的 meta.rows_read 和 meta.rows_written。对比 10、100、1,000 项时无变更检查，禁止全表扫描 |
+| Worker 请求 | 零后台轮询；仅解锁与手动点击 Sync 时发请求（<0.5% 日额度） | 核对账户每日 100,000 次免费额度 |
+| D1 行数 | 按需快照读取与单次 `/sync` 原子批写 | 记录全部 SQL 的 meta.rows_read 和 meta.rows_written，禁止全表扫描 |
 | 存储 | 免费单库 500 MB，单行或单 BLOB 2,000,000 字节 | 监测数据库总占用，80% 告警，预留文字操作空间。计入副本、索引、授权记录与迁移占用 |
 | CPU | 免费 HTTP 与 Cron 每次各 10 ms | 在实际绑定环境测认证、最大图片、导入、清理和带照片复制。记录 CPU 分布与超限错误，不能用纯网络耗时替代 |
 | SQL | 每条语句最多 100 个绑定参数 | 按语句参数数目拆分，大批写入仍保持必要原子性。SQL 文本与值分离 |
@@ -401,10 +371,10 @@ Cron 默认每 15 分钟运行一次，按 `expires_at` 索引取最早的一小
 ### 10.1 先验证五个失败代价最高的场景
 
 1. 两个初始化请求同时使用同一令牌。只有一个完整创建实例，另一个不留下半套凭据。
-2. 两个页面同时改同一商品，或一人预览离店后另一人新增商品。旧请求返回冲突，新数据不被清除。
-3. 完成购物已提交但客户端没有收到响应。以同一键重试后不二次扣减，删除项的照片消失，部分购买照片仍可访问。
-4. 管理员只有管理凭据。直接请求私密照片、复制、导出、改 PIN 均失败。经额外确认可销毁，但响应不包含原内容。
-5. 设备 A 离线，设备 B 改密、删除、使清单到期或先结束购物。A 重连后不能复活商品、新建旧清单或套用旧轮次进度。
+2. 两台设备分别离线修改同一条目后先后点击 Sync。三方合并同时保留两个版本并颜色高亮，不静默覆盖也不丢数据。
+3. 完成购物已提交但客户端没有收到响应。以同一键重试后不二次扣减，清空项的照片消失，保留缺货项的照片仍可访问。
+4. 移动端/平板端右向左滑动条目露出红色 Delete 确认按钮，误触滑动不直接删除，仅点击红色按钮才删除。
+5. 设备 A 离线编辑条目，设备 B 在云端删除或完成购物。A 点击 Sync 后，本地被编辑的条目被保留并标出冲突高亮，不静默丢失。
 
 ### 10.2 PRD 验收映射
 
@@ -413,11 +383,11 @@ Cron 默认每 15 分钟运行一次，按 `expires_at` 索引取最早的一小
 | AC-01、AC-02、AC-03、AC-04 | 初始化、访问、撤销、恢复 | Worker + D1 集成、双浏览器上下文、可控时钟 |
 | AC-05、AC-06、AC-07、AC-08 | 角色、私密授权、销毁、页面生命周期 | API 直接请求、Playwright、浏览器存储检查 |
 | AC-09、AC-10、AC-11、AC-12 | 录入、查重、语音、照片 | Vitest、设备授权拒绝、真机相机与相册 |
-| AC-13、AC-14、AC-15、AC-16 | 状态机、十进制、事务和并发 | Vitest、D1 条件写、故障注入、两端并发 |
+| AC-13、AC-14、AC-15、AC-16 | 状态机、十进制、滑动删除、Finish Shopping 与三方合并 | Vitest（`merge.test.ts`）、D1 事务测试、Playwright |
 | AC-17、AC-18 | 复制、级联删除、TTL | 迁移夹具、时间边界及 Cron 演练 |
-| AC-19、AC-20、AC-21 | IndexedDB、重放、权限变化 | 两个隔离上下文，离线、刷新、重复发送与重连 |
+| AC-19、AC-20、AC-21 | IndexedDB v2、手动 Sync、三方合并冲突高亮 | Vitest + Playwright 双设备并发模拟 |
 | AC-22、AC-23 | JSON 白名单及迁移 | 导出再导入、恶意字段、同名、过期、隐私保护 |
-| AC-24、AC-25 | 轮询、PWA、可见性 | 可控定时器、真机安装和队列跨版本更新 |
+| AC-24、AC-25 | 手动 Sync、PWA、可见性 | 无后台轮询验证、真机安装与离线改动跨刷新保留 |
 | AC-26、AC-27、AC-28 | 发布、可访问性、清空 | 免费账户部署演练、320 CSS 像素宽度、键盘与确认路径 |
 
 ### 10.3 模块交付顺序
