@@ -281,6 +281,73 @@ test.describe('ListCub E2E Responsive & Core Shopping Flows', () => {
       // Should NOT auto-sync; stays pending until user clicks Sync!
       await expect(page.getByTestId('sync-status-btn')).toContainText('Sync (');
       await triggerManualSync(page);
+
+      // Voice note recording (local-first) -> inline play -> manual Sync to D1 -> reload & verify persisted
+      await page.evaluate(() => {
+        const fakeMp4 = new Uint8Array([
+          0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20, 1, 2, 3, 4,
+        ]);
+        const mockStream = { getTracks: () => [{ stop: () => undefined }] };
+        Object.defineProperty(navigator, 'mediaDevices', {
+          configurable: true,
+          value: { getUserMedia: async () => mockStream },
+        });
+        class MockMediaRecorder {
+          state = 'inactive';
+          mimeType = 'audio/mp4';
+          ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+          onstop: (() => void) | null = null;
+          onerror: (() => void) | null = null;
+          static isTypeSupported(m: string) {
+            return m.startsWith('audio/mp4');
+          }
+          start() {
+            this.state = 'recording';
+          }
+          stop() {
+            this.state = 'inactive';
+            this.ondataavailable?.({ data: new Blob([fakeMp4], { type: 'audio/mp4' }) });
+            this.onstop?.();
+          }
+        }
+        (window as unknown as Record<string, unknown>).MediaRecorder = MockMediaRecorder;
+        class MockAudio {
+          src: string;
+          onended: (() => void) | null = null;
+          onerror: (() => void) | null = null;
+          constructor(src: string) {
+            this.src = src;
+          }
+          play() {
+            return Promise.resolve();
+          }
+          pause() {
+            return undefined;
+          }
+        }
+        (window as unknown as Record<string, unknown>).Audio = MockAudio;
+      });
+
+      await page.getByTestId('quick-audio-btn').click();
+      await expect(page.getByTestId('recording-bar')).toBeVisible();
+      await expect(page.getByTestId('recording-bar')).toContainText('/ 1:00');
+      await page.getByTestId('stop-record-btn').click();
+
+      const voiceRow = page.locator('[data-testid^="item-row-"]', { hasText: 'Untitled item' });
+      await expect(voiceRow).toBeVisible();
+      const playBtn = voiceRow.locator('[data-testid^="audio-play-btn-"]');
+      await expect(playBtn).toBeVisible();
+      await playBtn.click();
+      await expect(playBtn).toHaveClass(/playing/);
+      await playBtn.click();
+      await expect(playBtn).not.toHaveClass(/playing/);
+
+      // Sync voice note to Cloudflare D1 and verify it persists after reload
+      await expect(page.getByTestId('sync-status-btn')).toContainText('Sync (');
+      await triggerManualSync(page);
+      await page.reload();
+      await page.getByTestId('sync-status-btn').waitFor({ state: 'visible', timeout: 15_000 });
+      await expect(page.locator('[data-testid^="item-row-"]', { hasText: 'Untitled item' })).toBeVisible();
     }
   });
 

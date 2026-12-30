@@ -466,4 +466,120 @@ describe('Worker + D1 Integration Tests (Simplified Single-Role & ACCESS_PASSCOD
     const snap4 = (await (await h.req(`/api/v1/lists/${listId}`, { cookie: sess.cookie })).json()) as any;
     expect(snap4.items).toHaveLength(0);
   });
+
+  it('Voice note audio items: validates magic bytes, enforces 60s cap, supports PUT/GET/DELETE & untitled protection', async () => {
+    h = createTestHarness('001234');
+    const sess = await h.login('001234');
+
+    const { id: listId } = (await (
+      await h.req('/api/v1/lists', {
+        method: 'POST',
+        cookie: sess.cookie,
+        csrf: sess.csrf,
+        body: { name: 'Voice List', retentionDays: 14 },
+      })
+    ).json()) as any;
+
+    // Create an untitled item via /sync (matching local-first audio creation flow)
+    const syncRes = await h.req(`/api/v1/lists/${listId}/sync`, {
+      method: 'POST',
+      cookie: sess.cookie,
+      csrf: sess.csrf,
+      body: {
+        expectedRevision: 1,
+        creates: [
+          {
+            id: 'itm_voice1',
+            name: 'Untitled item',
+            isUntitled: true,
+            note: null,
+            quantity: null,
+            unit: null,
+            bought: null,
+            checked: false,
+            unavailable: false,
+          },
+        ],
+        updates: [],
+        deletes: [],
+      },
+    });
+    expect(syncRes.status).toBe(200);
+
+    // Reject invalid audio bytes (415)
+    const badAudio = encoder.encode('not-valid-audio-data-at-all');
+    expect(
+      (
+        await h.req(`/api/v1/lists/${listId}/items/itm_voice1/audio`, {
+          method: 'PUT',
+          cookie: sess.cookie,
+          csrf: sess.csrf,
+          rawBody: badAudio,
+        })
+      ).status,
+    ).toBe(415);
+
+    // Upload valid MP4 audio with duration > 60s -> server clamps duration to 60000ms
+    const fakeMp4 = new Uint8Array([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x4d, 0x34, 0x41, 0x20, 1, 2, 3, 4]);
+    const putRes = await h.req(`/api/v1/lists/${listId}/items/itm_voice1/audio`, {
+      method: 'PUT',
+      cookie: sess.cookie,
+      csrf: sess.csrf,
+      headers: { 'X-Audio-Duration-Ms': '75000' },
+      rawBody: fakeMp4,
+    });
+    expect(putRes.status).toBe(200);
+    const putJson = (await putRes.json()) as any;
+    expect(putJson.mime).toBe('audio/mp4');
+    expect(putJson.audioDurationMs).toBe(60000);
+
+    // GET /lists/:id returns hasAudio=true, audioDurationMs=60000, isUntitled=true
+    const snap = (await (await h.req(`/api/v1/lists/${listId}`, { cookie: sess.cookie })).json()) as any;
+    expect(snap.items[0]).toMatchObject({
+      id: 'itm_voice1',
+      name: 'Untitled item',
+      isUntitled: true,
+      hasAudio: true,
+      audioRevision: 1,
+      audioDurationMs: 60000,
+    });
+
+    // GET /audio streams back exact bytes with audio/mp4 content-type
+    const getAudio = await h.req(`/api/v1/lists/${listId}/items/itm_voice1/audio`, {
+      cookie: sess.cookie,
+    });
+    expect(getAudio.status).toBe(200);
+    expect(getAudio.headers.get('content-type')).toBe('audio/mp4');
+    const gotBytes = new Uint8Array(await getAudio.arrayBuffer());
+    expect(gotBytes).toEqual(fakeMp4);
+
+    // Cannot delete sole audio on an untitled item (409)
+    expect(
+      (
+        await h.req(`/api/v1/lists/${listId}/items/itm_voice1/audio`, {
+          method: 'DELETE',
+          cookie: sess.cookie,
+          csrf: sess.csrf,
+        })
+      ).status,
+    ).toBe(409);
+
+    // Deleting the item cascades audio removal
+    expect(
+      (
+        await h.req(`/api/v1/lists/${listId}/items/itm_voice1`, {
+          method: 'DELETE',
+          cookie: sess.cookie,
+          csrf: sess.csrf,
+        })
+      ).status,
+    ).toBe(204);
+    expect(
+      (
+        await h.req(`/api/v1/lists/${listId}/items/itm_voice1/audio`, {
+          cookie: sess.cookie,
+        })
+      ).status,
+    ).toBe(404);
+  });
 });

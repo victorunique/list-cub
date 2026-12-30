@@ -23,6 +23,9 @@ export interface MergeableItem {
   revision: number;
   hasPhoto: boolean;
   photoRevision: number | null;
+  hasAudio?: boolean;
+  audioRevision?: number | null;
+  audioDurationMs?: number | null;
 }
 
 export interface ConflictMarker {
@@ -34,6 +37,7 @@ export interface ConflictMarker {
 export interface SyncCreatePayload {
   id: string;
   name: string;
+  isUntitled?: boolean;
   note: string | null;
   quantity: string | null;
   unit: string | null;
@@ -45,6 +49,7 @@ export interface SyncCreatePayload {
 export interface SyncUpdatePayload {
   id: string;
   name: string;
+  isUntitled?: boolean;
   note: string | null;
   quantity: string | null;
   unit: string | null;
@@ -64,7 +69,7 @@ export interface MergeResult {
 }
 
 /**
- * Compare user-editable item fields (excluding revision/position/photo metadata).
+ * Compare user-editable item fields (excluding revision/position/photo/audio metadata).
  */
 export function itemsContentEqual(a: MergeableItem, b: MergeableItem): boolean {
   return (
@@ -83,6 +88,7 @@ function toCreatePayload(item: MergeableItem): SyncCreatePayload {
   return {
     id: item.id,
     name: item.name,
+    isUntitled: item.isUntitled,
     note: item.note,
     quantity: item.quantity,
     unit: item.unit,
@@ -96,6 +102,7 @@ function toUpdatePayload(item: MergeableItem): SyncUpdatePayload {
   return {
     id: item.id,
     name: item.name,
+    isUntitled: item.isUntitled,
     note: item.note,
     quantity: item.quantity,
     unit: item.unit,

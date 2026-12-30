@@ -8,7 +8,7 @@ import type { ConflictMarker, OfflineOpSnapshot } from '@domain/index';
  */
 
 const DB_NAME = 'listcub_offline_v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 
 export interface QueuedProgressOp extends OfflineOpSnapshot {
   partition: string;
@@ -33,6 +33,20 @@ export interface ListSyncState {
   pendingCount: number;
   bumpedRound: boolean;
   conflicts: Record<string, ConflictMarker>;
+  updatedAt: number;
+}
+
+export interface StoredMediaRecord {
+  key: string; // `${partition}:${listId}:${itemId}:${kind}`
+  partition: string;
+  listId: string;
+  itemId: string;
+  kind: 'photo' | 'audio';
+  action: 'put' | 'delete';
+  pendingUpload: boolean;
+  blob?: Blob;
+  mime?: string;
+  durationMs?: number;
   updatedAt: number;
 }
 
@@ -72,6 +86,11 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains('sync_state')) {
         const store = db.createObjectStore('sync_state', { keyPath: 'key' });
         store.createIndex('by_partition', 'partition', { unique: false });
+      }
+      if (!db.objectStoreNames.contains('media')) {
+        const store = db.createObjectStore('media', { keyPath: 'key' });
+        store.createIndex('by_partition', 'partition', { unique: false });
+        store.createIndex('by_list', 'listId', { unique: false });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -320,10 +339,132 @@ export async function deleteOrdinaryListSnapshot(partition: string, listId: stri
   const db = await openDb();
   const key = `${partition}:${listId}`;
   try {
-    const tx = db.transaction(['lists', 'baselines', 'sync_state'], 'readwrite');
+    const tx = db.transaction(['lists', 'baselines', 'sync_state', 'media'], 'readwrite');
     tx.objectStore('lists').delete(key);
     tx.objectStore('baselines').delete(key);
     tx.objectStore('sync_state').delete(key);
+    const mediaStore = tx.objectStore('media');
+    const listMedia = (await reqPromise(mediaStore.index('by_list').getAll(listId))) as StoredMediaRecord[];
+    for (const m of listMedia) {
+      if (m.partition === partition) mediaStore.delete(m.key);
+    }
+    await txDone(tx);
+  } finally {
+    db.close();
+  }
+}
+
+export function mediaKey(
+  partition: string,
+  listId: string,
+  itemId: string,
+  kind: 'photo' | 'audio',
+): string {
+  return `${partition}:${listId}:${itemId}:${kind}`;
+}
+
+export async function saveLocalMedia(
+  record: Omit<StoredMediaRecord, 'key' | 'updatedAt'>,
+): Promise<StoredMediaRecord> {
+  const db = await openDb();
+  const full: StoredMediaRecord = {
+    ...record,
+    key: mediaKey(record.partition, record.listId, record.itemId, record.kind),
+    updatedAt: Date.now(),
+  };
+  try {
+    const tx = db.transaction('media', 'readwrite');
+    tx.objectStore('media').put(full);
+    await txDone(tx);
+    return full;
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadLocalMedia(
+  partition: string,
+  listId: string,
+  itemId: string,
+  kind: 'photo' | 'audio',
+): Promise<StoredMediaRecord | null> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction('media', 'readonly');
+    const row = (await reqPromise(
+      tx.objectStore('media').get(mediaKey(partition, listId, itemId, kind)),
+    )) as StoredMediaRecord | undefined;
+    return row ?? null;
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadPendingMediaForList(
+  partition: string,
+  listId: string,
+): Promise<StoredMediaRecord[]> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction('media', 'readonly');
+    const rows = (await reqPromise(
+      tx.objectStore('media').index('by_list').getAll(listId),
+    )) as StoredMediaRecord[];
+    return rows.filter((r) => r.partition === partition && r.pendingUpload);
+  } finally {
+    db.close();
+  }
+}
+
+export async function loadAllPendingMedia(partition: string): Promise<StoredMediaRecord[]> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction('media', 'readonly');
+    const rows = (await reqPromise(
+      tx.objectStore('media').index('by_partition').getAll(partition),
+    )) as StoredMediaRecord[];
+    return rows.filter((r) => r.pendingUpload);
+  } finally {
+    db.close();
+  }
+}
+
+export async function markMediaSynced(
+  partition: string,
+  listId: string,
+  itemId: string,
+  kind: 'photo' | 'audio',
+): Promise<void> {
+  const db = await openDb();
+  const key = mediaKey(partition, listId, itemId, kind);
+  try {
+    const tx = db.transaction('media', 'readwrite');
+    const store = tx.objectStore('media');
+    const existing = (await reqPromise(store.get(key))) as StoredMediaRecord | undefined;
+    if (existing) {
+      if (existing.action === 'delete') {
+        store.delete(key);
+      } else {
+        store.put({ ...existing, pendingUpload: false, updatedAt: Date.now() });
+      }
+    }
+    await txDone(tx);
+  } finally {
+    db.close();
+  }
+}
+
+export async function deleteItemMedia(
+  partition: string,
+  listId: string,
+  itemId: string,
+): Promise<void> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction('media', 'readwrite');
+    const store = tx.objectStore('media');
+    store.delete(mediaKey(partition, listId, itemId, 'photo'));
+    store.delete(mediaKey(partition, listId, itemId, 'audio'));
     await txDone(tx);
   } finally {
     db.close();
@@ -425,17 +566,18 @@ export async function getMetaValue<T>(key: string): Promise<T | null> {
 }
 
 /**
- * Clears all business data & sync state for all partitions (used on Sign Out or revoked session).
+ * Clears all business data, media cache & sync state for all partitions (used on Sign Out or revoked session).
  */
 export async function clearAllOfflineData(): Promise<void> {
   const db = await openDb();
   try {
-    const tx = db.transaction(['meta', 'lists', 'queue', 'baselines', 'sync_state'], 'readwrite');
+    const tx = db.transaction(['meta', 'lists', 'queue', 'baselines', 'sync_state', 'media'], 'readwrite');
     tx.objectStore('meta').clear();
     tx.objectStore('lists').clear();
     tx.objectStore('queue').clear();
     tx.objectStore('baselines').clear();
     tx.objectStore('sync_state').clear();
+    tx.objectStore('media').clear();
     await txDone(tx);
   } finally {
     db.close();

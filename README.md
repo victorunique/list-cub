@@ -7,10 +7,10 @@ Each family self-hosts a single instance on their own free Cloudflare account wi
 ## Features
 
 - **Simple Shared Family Access**: One shared family passcode configured directly as a Cloudflare Worker Secret (`ACCESS_PASSCODE`, 6–128 characters, preserving leading zeros and case). Single user role — no separate admin accounts, setup wizards, or recovery codes.
-- **Fast Multi-Language Entry**: Single-item or batch paste/dictation (splitting on newlines, `,`, `，`, `、`) with local English quantity/unit extraction (`3 bottles of milk`, `500g beef`, `12 eggs`, `1.5 kg apples`) while preserving non-English text and brand names (`7UP`, `三桶牛奶`).
+- **Fast Multi-Language Entry**: Single-item or batch paste (splitting on newlines, `,`, `，`, `、`) with local English quantity/unit extraction (`3 bottles of milk`, `500g beef`, `12 eggs`, `1.5 kg apples`) while preserving non-English text and brand names (`7UP`, `三桶牛奶`).
 - **Partial Purchases, Unavailable, Swipe-to-Delete & Finish Shopping**: Track exact decimal quantities (`0.8 / 1.5 kg`), swipe right-to-left on mobile/tablet to reveal a red `Delete` confirmation button, mark items unavailable without losing bought progress, Undo accidental ticks, and Finish Shopping at any time to clear all unfinished non-unavailable items as bought (with an optional toggle to clear unavailable items too).
-- **Reference Photos in D1**: Client-side EXIF-stripped WebP/JPEG compression (≤1280px, ≤512 KiB) stored in D1 BLOBs with no R2 required.
-- **Local-First Editing, Manual Sync & Zero-Loss Conflict Merge**: All item edits stay local in IndexedDB with zero background polling; tap the header **Sync** button to push/pull against Cloudflare D1 via 3-way auto-merge that keeps both versions and highlights conflicts by color whenever two devices diverge.
+- **Reference Photos & Voice Notes in D1**: Attach compressed photos (≤1280px, ≤512 KiB) or direct voice-note recordings (click to start/stop, 1-minute max with auto-truncation & notice, inline Play/Pause right in the list, default `Untitled item`) stored as D1 BLOBs with no R2 required.
+- **Local-First Editing, Manual Sync & Zero-Loss Conflict Merge**: All item edits, photos, and voice notes are saved locally in IndexedDB v3 first with zero background polling; tap the header **Sync** button to push/pull against Cloudflare D1 via 3-way auto-merge that keeps both versions and highlights conflicts by color whenever two devices diverge.
 - **Retention & JSON Transfer**: Per-list expiry (1, 3, 7, 14, 30, 90 days, custom, or `Never`) enforced by API + 15-minute Cron cleanup, plus JSON v1 export/import right from Settings.
 
 ---

@@ -666,6 +666,62 @@ button.danger-btn:not(:disabled):hover {
   display: block;
 }
 
+.audio-play-btn {
+  min-height: 44px;
+  padding: 0 11px;
+  border-radius: 12px;
+  background: var(--mint);
+  color: var(--deep);
+  font-size: 13px;
+  font-weight: 700;
+  gap: 5px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.audio-play-btn:not(:disabled):hover {
+  background: #c5e7d0;
+}
+
+.audio-play-btn.playing {
+  background: var(--green);
+  color: #ffffff;
+}
+
+.recording-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border-radius: 14px;
+  background: var(--blush);
+  color: var(--danger);
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.recording-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--danger);
+  flex-shrink: 0;
+  animation: rec-pulse 1s ease-in-out infinite;
+}
+
+@keyframes rec-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+}
+
 .bought-toggle {
   margin: 16px 0 8px;
   color: var(--muted);

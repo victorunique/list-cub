@@ -116,6 +116,17 @@ export const photosTable = sqliteTable('photos', {
   revision: integer('revision').notNull().default(1),
 });
 
+export const audiosTable = sqliteTable('audios', {
+  itemId: text('item_id')
+    .primaryKey()
+    .references(() => itemsTable.id, { onDelete: 'cascade' }),
+  mime: text('mime').notNull(),
+  payload: blob('payload', { mode: 'buffer' }).notNull(),
+  byteCount: integer('byte_count').notNull(),
+  durationMs: integer('duration_ms').notNull().default(0),
+  revision: integer('revision').notNull().default(1),
+});
+
 export const receiptsTable = sqliteTable(
   'receipts',
   {

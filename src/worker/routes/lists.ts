@@ -55,6 +55,8 @@ interface ItemRow {
   position: number;
   revision: number;
   photo_revision: number | null;
+  audio_revision?: number | null;
+  audio_duration_ms?: number | null;
 }
 
 export function mapItemRowToDto(row: ItemRow): ItemDto {
@@ -73,6 +75,9 @@ export function mapItemRowToDto(row: ItemRow): ItemDto {
     revision: row.revision,
     hasPhoto: row.photo_revision !== null,
     photoRevision: row.photo_revision,
+    hasAudio: (row.audio_revision ?? null) !== null,
+    audioRevision: row.audio_revision ?? null,
+    audioDurationMs: row.audio_duration_ms ?? null,
   };
 }
 
@@ -261,9 +266,12 @@ listsRoutes.get('/lists/:id', async (c) => {
   const itemsRes = await c.env.DB.prepare(
     `SELECT i.id, i.list_id, i.name, i.is_untitled, i.note, i.unit,
             i.target, i.bought, i.checked, i.unavailable, i.position, i.revision,
-            p.revision AS photo_revision
+            p.revision AS photo_revision,
+            a.revision AS audio_revision,
+            a.duration_ms AS audio_duration_ms
      FROM items AS i
      LEFT JOIN photos AS p ON p.item_id = i.id
+     LEFT JOIN audios AS a ON a.item_id = i.id
      WHERE i.list_id = ?1
      ORDER BY i.position ASC, i.id ASC`,
   )
@@ -406,6 +414,13 @@ listsRoutes.post('/lists/:id/duplicate', async (c) => {
         `INSERT INTO photos (item_id, mime, payload, byte_count, revision)
          SELECT ?1, mime, payload, byte_count, 1
          FROM photos WHERE item_id = ?2`,
+      ).bind(newItemId, row.id),
+    );
+    stmts.push(
+      c.env.DB.prepare(
+        `INSERT INTO audios (item_id, mime, payload, byte_count, duration_ms, revision)
+         SELECT ?1, mime, payload, byte_count, duration_ms, 1
+         FROM audios WHERE item_id = ?2`,
       ).bind(newItemId, row.id),
     );
   }
@@ -755,7 +770,7 @@ listsRoutes.post('/lists/:id/sync', async (c) => {
     stmts.push(
       c.env.DB.prepare(
         `INSERT INTO items (id, list_id, name, is_untitled, note, unit, target, bought, checked, unavailable, position, revision)
-         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
+         VALUES (?1, ?2, ?3, ?11, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1)
          ON CONFLICT(id) DO NOTHING`,
       ).bind(
         item.id,
@@ -768,6 +783,7 @@ listsRoutes.post('/lists/:id/sync', async (c) => {
         norm.checked,
         norm.unavailable,
         nextPos,
+        item.isUntitled ? 1 : 0,
       ),
     );
     nextPos += 1000;
@@ -779,7 +795,7 @@ listsRoutes.post('/lists/:id/sync', async (c) => {
     stmts.push(
       c.env.DB.prepare(
         `UPDATE items
-         SET name = ?1, is_untitled = 0, note = ?2, unit = ?3, target = ?4,
+         SET name = ?1, is_untitled = ?10, note = ?2, unit = ?3, target = ?4,
              bought = ?5, checked = ?6, unavailable = ?7, revision = revision + 1
          WHERE id = ?8 AND list_id = ?9`,
       ).bind(
@@ -792,6 +808,7 @@ listsRoutes.post('/lists/:id/sync', async (c) => {
         norm.unavailable,
         item.id,
         listId,
+        item.isUntitled ? 1 : 0,
       ),
     );
   }
@@ -838,9 +855,12 @@ listsRoutes.post('/lists/:id/sync', async (c) => {
   const itemsRes = await c.env.DB.prepare(
     `SELECT i.id, i.list_id, i.name, i.is_untitled, i.note, i.unit,
             i.target, i.bought, i.checked, i.unavailable, i.position, i.revision,
-            p.revision AS photo_revision
+            p.revision AS photo_revision,
+            a.revision AS audio_revision,
+            a.duration_ms AS audio_duration_ms
      FROM items AS i
      LEFT JOIN photos AS p ON p.item_id = i.id
+     LEFT JOIN audios AS a ON a.item_id = i.id
      WHERE i.list_id = ?1
      ORDER BY i.position ASC, i.id ASC`,
   )

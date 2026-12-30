@@ -10,11 +10,14 @@ import {
   Menu,
   Mic,
   MoreHorizontal,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   ShoppingBasket,
   SlidersHorizontal,
   Square,
+  X,
 } from 'lucide-react';
 import type {
   BootstrapResponse,
@@ -25,6 +28,7 @@ import type {
   LoginThrottleStatus,
 } from '@contracts/index';
 import {
+  UNTITLED_ITEM_NAME,
   computeListProgress,
   deriveItemStatus,
   formatMilli,
@@ -53,25 +57,33 @@ import {
 import { SwipeableItemRow } from './components/SwipeableItemRow.js';
 import { UnlockScreen } from './components/UnlockScreen.js';
 import { api, ApiClientError } from './lib/api.js';
-import { generateId } from './lib/crypto.js';
 import {
-  WakeLockController,
-  isWebSpeechSupported,
-  startVoiceDictation,
-  type VoiceSession,
-} from './lib/devices.js';
+  formatAudioDuration,
+  isAudioRecordingSupported,
+  startAudioRecording,
+  type AudioRecorderSession,
+  type AudioRecordingResult,
+} from './lib/audio.js';
+import { generateId } from './lib/crypto.js';
+import { WakeLockController } from './lib/devices.js';
 import { compressPhotoFile } from './lib/photo.js';
 import {
   clearAllOfflineData,
   commitSyncedList,
+  deleteItemMedia,
   deleteOrdinaryListSnapshot,
   getMetaValue,
+  loadAllPendingMedia,
   loadAllSyncStates,
   loadBaselineSnapshot,
   loadListSyncState,
+  loadLocalMedia,
   loadOrdinaryDirectory,
   loadOrdinaryListSnapshot,
+  loadPendingMediaForList,
+  markMediaSynced,
   saveLocalListEdit,
+  saveLocalMedia,
   saveOrdinaryDirectory,
   setMetaValue,
   updateListConflicts,
@@ -126,14 +138,18 @@ export function App() {
   // Manual sync & conflict tracking
   const [syncing, setSyncing] = useState(false);
   const [syncStates, setSyncStates] = useState<Record<string, ListSyncState>>({});
+  const [pendingMediaCount, setPendingMediaCount] = useState(0);
   const [syncBanner, setSyncBanner] = useState<{ kind: 'info' | 'warn'; text: string } | null>(null);
 
   // Swipe-to-delete state (only one row open at a time)
   const [swipedItemId, setSwipedItemId] = useState<string | null>(null);
 
-  // Photo object URLs
+  // Photo & Audio object URLs + inline audio playback
   const [photoUrls, setPhotoUrls] = useState<Record<string, string>>({});
   const photoUrlsRef = useRef<Record<string, string>>({});
+  const audioUrlsRef = useRef<Record<string, string>>({});
+  const audioPlayerRef = useRef<HTMLAudioElement | null>(null);
+  const [playingAudioItemId, setPlayingAudioItemId] = useState<string | null>(null);
   const [lightboxPhoto, setLightboxPhoto] = useState<{ url: string; name: string } | null>(null);
 
   // Shopping UI state
@@ -144,11 +160,11 @@ export function App() {
   const undoTimerRef = useRef<number | null>(null);
   const [dragItemId, setDragItemId] = useState<string | null>(null);
 
-  // Voice dictation
+  // Voice note recording (click to start, click to stop; 1-minute max cap)
   const [voiceActive, setVoiceActive] = useState(false);
-  const [voiceDisclosed, setVoiceDisclosed] = useState(false);
+  const [recordingMs, setRecordingMs] = useState(0);
   const [voiceBanner, setVoiceBanner] = useState('');
-  const voiceSessionRef = useRef<VoiceSession | null>(null);
+  const voiceSessionRef = useRef<AudioRecorderSession | null>(null);
 
   // Modals
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -173,23 +189,44 @@ export function App() {
 
   const quickPhotoInputRef = useRef<HTMLInputElement>(null);
 
+  const stopAudioPlayback = useCallback(() => {
+    if (audioPlayerRef.current) {
+      audioPlayerRef.current.pause();
+      audioPlayerRef.current.src = '';
+      audioPlayerRef.current = null;
+    }
+    setPlayingAudioItemId(null);
+  }, []);
+
   const revokeAllPhotos = useCallback(() => {
+    stopAudioPlayback();
+    voiceSessionRef.current?.cancel();
+    voiceSessionRef.current = null;
+    setVoiceActive(false);
     for (const url of Object.values(photoUrlsRef.current)) {
       URL.revokeObjectURL(url);
     }
     photoUrlsRef.current = {};
+    for (const url of Object.values(audioUrlsRef.current)) {
+      URL.revokeObjectURL(url);
+    }
+    audioUrlsRef.current = {};
     setPhotoUrls({});
     setLightboxPhoto(null);
-  }, []);
+  }, [stopAudioPlayback]);
 
   const refreshAllSyncStates = useCallback(async (partition: string) => {
     if (!partition) return;
-    const all = await loadAllSyncStates(partition).catch(() => []);
+    const [all, pendingMedia] = await Promise.all([
+      loadAllSyncStates(partition).catch(() => []),
+      loadAllPendingMedia(partition).catch(() => []),
+    ]);
     const map: Record<string, ListSyncState> = {};
     for (const s of all) {
       map[s.listId] = s;
     }
     setSyncStates(map);
+    setPendingMediaCount(pendingMedia.length);
   }, []);
 
   // Register Service Worker safely
@@ -213,9 +250,9 @@ export function App() {
     }
   }, []);
 
-  // Load photo thumbnails lazily for items that have photos
+  // Load photo thumbnails lazily: prefer local IndexedDB media cache, fallback to server when online
   useEffect(() => {
-    if (!activeList || !online) return;
+    if (!activeList || !cachePartition) return;
     const epoch = requestEpochRef.current;
 
     for (const item of activeList.items) {
@@ -223,17 +260,114 @@ export function App() {
       const cacheKey = `${item.id}:${item.photoRevision ?? 1}`;
       if (photoUrlsRef.current[cacheKey]) continue;
 
-      api
-        .request<Blob>(`/api/v1/lists/${activeList.id}/items/${item.id}/photo`)
-        .then(({ data }) => {
+      void (async () => {
+        const local = await loadLocalMedia(cachePartition, activeList.id, item.id, 'photo').catch(
+          () => null,
+        );
+        if (requestEpochRef.current !== epoch) return;
+        if (local && local.action === 'put' && local.blob) {
+          const url = URL.createObjectURL(local.blob);
+          photoUrlsRef.current[cacheKey] = url;
+          setPhotoUrls((prev) => ({ ...prev, [cacheKey]: url }));
+          return;
+        }
+        if (!online) return;
+        try {
+          const { data } = await api.request<Blob>(
+            `/api/v1/lists/${activeList.id}/items/${item.id}/photo`,
+          );
           if (requestEpochRef.current !== epoch) return;
+          await saveLocalMedia({
+            partition: cachePartition,
+            listId: activeList.id,
+            itemId: item.id,
+            kind: 'photo',
+            action: 'put',
+            pendingUpload: false,
+            blob: data,
+            mime: data.type || 'image/webp',
+          }).catch(() => undefined);
           const url = URL.createObjectURL(data);
           photoUrlsRef.current[cacheKey] = url;
           setPhotoUrls((prev) => ({ ...prev, [cacheKey]: url }));
-        })
-        .catch(() => undefined);
+        } catch {
+          // ignore
+        }
+      })();
     }
-  }, [activeList, online]);
+  }, [activeList, cachePartition, online]);
+
+  // Inline play/pause handler for voice-note audio items
+  const togglePlayAudio = useCallback(
+    async (item: ItemDto) => {
+      if (!activeList || !cachePartition || !item.hasAudio) return;
+      if (playingAudioItemId === item.id) {
+        stopAudioPlayback();
+        return;
+      }
+      stopAudioPlayback();
+
+      const cacheKey = `${item.id}:${item.audioRevision ?? 1}`;
+      let url = audioUrlsRef.current[cacheKey];
+
+      if (!url) {
+        const local = await loadLocalMedia(cachePartition, activeList.id, item.id, 'audio').catch(
+          () => null,
+        );
+        if (local && local.action === 'put' && local.blob) {
+          url = URL.createObjectURL(local.blob);
+          audioUrlsRef.current[cacheKey] = url;
+        } else if (online) {
+          try {
+            const { data } = await api.request<Blob>(
+              `/api/v1/lists/${activeList.id}/items/${item.id}/audio`,
+            );
+            await saveLocalMedia({
+              partition: cachePartition,
+              listId: activeList.id,
+              itemId: item.id,
+              kind: 'audio',
+              action: 'put',
+              pendingUpload: false,
+              blob: data,
+              mime: data.type || 'audio/mp4',
+              durationMs: item.audioDurationMs ?? 0,
+            }).catch(() => undefined);
+            url = URL.createObjectURL(data);
+            audioUrlsRef.current[cacheKey] = url;
+          } catch {
+            setVoiceBanner('Could not load this voice note.');
+            return;
+          }
+        } else {
+          setVoiceBanner('Connect to the internet to download this voice note.');
+          return;
+        }
+      }
+
+      const audio = new Audio(url);
+      audioPlayerRef.current = audio;
+      setPlayingAudioItemId(item.id);
+      audio.onended = () => {
+        if (audioPlayerRef.current === audio) {
+          audioPlayerRef.current = null;
+          setPlayingAudioItemId(null);
+        }
+      };
+      audio.onerror = () => {
+        if (audioPlayerRef.current === audio) {
+          audioPlayerRef.current = null;
+          setPlayingAudioItemId(null);
+        }
+      };
+      try {
+        await audio.play();
+      } catch {
+        setPlayingAudioItemId(null);
+      }
+    },
+    [activeList, cachePartition, online, playingAudioItemId, stopAudioPlayback],
+  );
 
   const fetchDirectory = useCallback(async (partition: string): Promise<ListDirectoryEntry[]> => {
     const { data } = await api.request<{
@@ -476,16 +610,17 @@ export function App() {
         throw err;
       }
 
-      const [local, baseline, state] = await Promise.all([
+      const [local, baseline, state, pendingMedia] = await Promise.all([
         loadOrdinaryListSnapshot(partition, listId).catch(() => null),
         loadBaselineSnapshot(partition, listId).catch(() => null),
         loadListSyncState(partition, listId).catch(() => null),
+        loadPendingMediaForList(partition, listId).catch(() => []),
       ]);
 
       const existingConflicts = state?.conflicts ?? {};
 
-      // If no local edits exist on this list, simply fast-forward to remote
-      if (!state?.dirty || !local) {
+      // If no local edits and no pending media exist on this list, simply fast-forward to remote
+      if (!state?.dirty && pendingMedia.length === 0) {
         const validIds = new Set(remote.items.map((i) => i.id));
         const surviving: Record<string, ConflictMarker> = {};
         for (const [k, v] of Object.entries(existingConflicts)) {
@@ -495,44 +630,86 @@ export function App() {
         return 0;
       }
 
-      // 3-way auto-merge: base vs local vs remote (never lose data)
-      const baseItems = baseline?.items ?? [];
-      const merged = mergeListSnapshots(baseItems, local.items, remote.items, generateId);
+      let authoritative = remote;
+      const combinedConflicts: Record<string, ConflictMarker> = { ...existingConflicts };
+      let newConflictCount = 0;
 
-      const combinedConflicts: Record<string, ConflictMarker> = {
-        ...existingConflicts,
-        ...merged.conflicts,
-      };
-      const mergedIds = new Set(merged.mergedItems.map((i) => i.id));
-      for (const k of Object.keys(combinedConflicts)) {
-        if (!mergedIds.has(k)) delete combinedConflicts[k];
+      if (state?.dirty && local) {
+        // 3-way auto-merge: base vs local vs remote (never lose data)
+        const baseItems = baseline?.items ?? [];
+        const merged = mergeListSnapshots(baseItems, local.items, remote.items, generateId);
+        newConflictCount = Object.keys(merged.conflicts).length;
+
+        Object.assign(combinedConflicts, merged.conflicts);
+        const mergedIds = new Set(merged.mergedItems.map((i) => i.id));
+        for (const k of Object.keys(combinedConflicts)) {
+          if (!mergedIds.has(k)) delete combinedConflicts[k];
+        }
+
+        if (merged.hasMutations || state.bumpedRound) {
+          try {
+            const { data } = await api.request<ListSnapshotDto>(`/api/v1/lists/${listId}/sync`, {
+              method: 'POST',
+              body: {
+                expectedRevision: remote.revision,
+                creates: merged.creates,
+                updates: merged.updates,
+                deletes: merged.deletes,
+                order: merged.mergedItems.map((i) => i.id),
+                bumpRound: state.bumpedRound || undefined,
+              },
+            });
+            authoritative = data;
+          } catch (err) {
+            if (err instanceof ApiClientError && err.status === 409 && attempt < 2) {
+              return syncSingleList(partition, listId, attempt + 1);
+            }
+            throw err;
+          }
+        }
       }
 
-      let authoritative = remote;
-      if (merged.hasMutations || state.bumpedRound) {
-        try {
-          const { data } = await api.request<ListSnapshotDto>(`/api/v1/lists/${listId}/sync`, {
-            method: 'POST',
-            body: {
-              expectedRevision: remote.revision,
-              creates: merged.creates,
-              updates: merged.updates,
-              deletes: merged.deletes,
-              order: merged.mergedItems.map((i) => i.id),
-              bumpRound: state.bumpedRound || undefined,
-            },
-          });
-          authoritative = data;
-        } catch (err) {
-          if (err instanceof ApiClientError && err.status === 409 && attempt < 2) {
-            return syncSingleList(partition, listId, attempt + 1);
+      // Flush pending local photos and audio recordings to Cloudflare D1
+      if (pendingMedia.length > 0) {
+        const survivingIds = new Set(authoritative.items.map((i) => i.id));
+        let uploadedAny = false;
+        for (const m of pendingMedia) {
+          if (!survivingIds.has(m.itemId)) {
+            await markMediaSynced(partition, listId, m.itemId, m.kind).catch(() => undefined);
+            continue;
           }
-          throw err;
+          if (m.action === 'put' && m.blob) {
+            if (m.kind === 'photo') {
+              await api.request(`/api/v1/lists/${listId}/items/${m.itemId}/photo`, {
+                method: 'PUT',
+                rawBody: m.blob,
+              });
+            } else {
+              await api.request(`/api/v1/lists/${listId}/items/${m.itemId}/audio`, {
+                method: 'PUT',
+                rawBody: m.blob,
+                headers: { 'X-Audio-Duration-Ms': String(m.durationMs ?? 0) },
+              });
+            }
+            uploadedAny = true;
+          } else if (m.action === 'delete') {
+            await api
+              .request(`/api/v1/lists/${listId}/items/${m.itemId}/${m.kind}`, {
+                method: 'DELETE',
+              })
+              .catch(() => undefined);
+            uploadedAny = true;
+          }
+          await markMediaSynced(partition, listId, m.itemId, m.kind).catch(() => undefined);
+        }
+        if (uploadedAny) {
+          const { data: refreshed } = await api.request<ListSnapshotDto>(`/api/v1/lists/${listId}`);
+          authoritative = refreshed;
         }
       }
 
       await commitSyncedList(partition, authoritative, combinedConflicts);
-      return Object.keys(merged.conflicts).length;
+      return newConflictCount;
     },
     [],
   );
@@ -549,10 +726,16 @@ export function App() {
     setSyncBanner(null);
 
     try {
-      const allStates = await loadAllSyncStates(cachePartition).catch(() => []);
+      const [allStates, allPendingMedia] = await Promise.all([
+        loadAllSyncStates(cachePartition).catch(() => []),
+        loadAllPendingMedia(cachePartition).catch(() => []),
+      ]);
       const targetIds = new Set<string>();
       for (const s of allStates) {
         if (s.dirty) targetIds.add(s.listId);
+      }
+      for (const m of allPendingMedia) {
+        targetIds.add(m.listId);
       }
       if (activeListId) targetIds.add(activeListId);
 
@@ -724,6 +907,7 @@ export function App() {
   const handleDeleteItem = useCallback(
     async (itemId: string) => {
       if (!activeList) return;
+      if (playingAudioItemId === itemId) stopAudioPlayback();
       const updatedItems = activeList.items.filter((i) => i.id !== itemId);
 
       // If this item was part of a conflict pair, clear the conflict highlight on its surviving partner
@@ -738,10 +922,15 @@ export function App() {
         }
       }
 
+      if (cachePartition) {
+        await deleteItemMedia(cachePartition, activeList.id, itemId).catch(() => undefined);
+      }
+
       setSwipedItemId(null);
       await commitLocalMutation(updatedItems, { conflicts: nextConflicts });
+      if (cachePartition) await refreshAllSyncStates(cachePartition);
     },
-    [activeConflicts, activeList, commitLocalMutation],
+    [activeConflicts, activeList, cachePartition, commitLocalMutation, playingAudioItemId, refreshAllSyncStates, stopAudioPlayback],
   );
 
   // Quick add submission (local-first)
@@ -787,6 +976,9 @@ export function App() {
       revision: 1,
       hasPhoto: false,
       photoRevision: null,
+      hasAudio: false,
+      audioRevision: null,
+      audioDurationMs: null,
     };
 
     setQuickInput('');
@@ -949,8 +1141,10 @@ export function App() {
   }, [activeList]);
 
   const totalPendingChanges = useMemo(
-    () => Object.values(syncStates).reduce((sum, s) => sum + (s.dirty ? Math.max(1, s.pendingCount) : 0), 0),
-    [syncStates],
+    () =>
+      Object.values(syncStates).reduce((sum, s) => sum + (s.dirty ? Math.max(1, s.pendingCount) : 0), 0) +
+      pendingMediaCount,
+    [pendingMediaCount, syncStates],
   );
 
   const activeConflictCount = Object.keys(activeConflicts).length;
@@ -1164,6 +1358,27 @@ export function App() {
             }}
           >
             {photoUrl ? <img src={photoUrl} alt={item.name} /> : <Camera size={18} aria-hidden="true" />}
+          </button>
+        )}
+
+        {item.hasAudio && (
+          <button
+            type="button"
+            className={`audio-play-btn${playingAudioItemId === item.id ? ' playing' : ''}`}
+            aria-label={
+              playingAudioItemId === item.id
+                ? `Pause voice note for ${item.name}`
+                : `Play voice note for ${item.name}`
+            }
+            data-testid={`audio-play-btn-${item.id}`}
+            onClick={() => void togglePlayAudio(item)}
+          >
+            {playingAudioItemId === item.id ? (
+              <Pause size={16} aria-hidden="true" />
+            ) : (
+              <Play size={16} aria-hidden="true" />
+            )}
+            <span>{formatAudioDuration(item.audioDurationMs)}</span>
           </button>
         )}
 
@@ -1392,8 +1607,40 @@ export function App() {
 
               <div className="composer-wrap">
                 {voiceBanner && (
-                  <div className="warn-box" style={{ marginBottom: 8 }}>
+                  <div className="warn-box" role="status" data-testid="voice-banner" style={{ marginBottom: 8 }}>
                     {voiceBanner}
+                  </div>
+                )}
+                {voiceActive && (
+                  <div className="recording-bar" role="status" data-testid="recording-bar">
+                    <div className="row" style={{ gap: 8 }}>
+                      <span className="recording-dot" aria-hidden="true" />
+                      <span>Recording {formatAudioDuration(recordingMs)} / 1:00</span>
+                    </div>
+                    <div className="row" style={{ gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn secondary"
+                        style={{ minHeight: 36, padding: '0 10px' }}
+                        data-testid="cancel-record-btn"
+                        onClick={() => {
+                          voiceSessionRef.current?.cancel();
+                          voiceSessionRef.current = null;
+                          setVoiceActive(false);
+                        }}
+                      >
+                        <X size={16} /> Cancel
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger-btn"
+                        style={{ minHeight: 36, padding: '0 12px' }}
+                        data-testid="stop-record-btn"
+                        onClick={() => voiceSessionRef.current?.stop()}
+                      >
+                        <Square size={14} /> Stop &amp; save
+                      </button>
+                    </div>
                   </div>
                 )}
                 <div className="composer">
@@ -1430,61 +1677,150 @@ export function App() {
                     onChange={async (e) => {
                       const file = e.target.files?.[0];
                       e.target.value = '';
-                      if (!file || !activeList || !online) return;
+                      if (!file || !activeList || !cachePartition) return;
                       try {
                         const compressed = await compressPhotoFile(file);
-                        const fd = new FormData();
-                        fd.append('id', generateId('itm'));
-                        fd.append('name', quickInput.trim());
-                        fd.append('photo', compressed.blob, 'photo.webp');
-                        const { data } = await api.request<{ item: ItemDto }>(
-                          `/api/v1/lists/${activeList.id}/items/photo`,
-                          {
-                            method: 'POST',
-                            rawBody: fd,
-                          },
-                        );
-                        setQuickInput('');
-                        await commitLocalMutation([...activeList.items, data.item], {
-                          incrementPending: false,
+                        const itemId = generateId('itm');
+                        const rawName = quickInput.trim();
+                        const isUntitled = rawName.length === 0;
+                        const maxPos = activeList.items.reduce((m, i) => Math.max(m, i.position), 0);
+
+                        await saveLocalMedia({
+                          partition: cachePartition,
+                          listId: activeList.id,
+                          itemId,
+                          kind: 'photo',
+                          action: 'put',
+                          pendingUpload: true,
+                          blob: compressed.blob,
+                          mime: compressed.mime,
                         });
+                        const cacheKey = `${itemId}:1`;
+                        const url = URL.createObjectURL(compressed.blob);
+                        photoUrlsRef.current[cacheKey] = url;
+                        setPhotoUrls((prev) => ({ ...prev, [cacheKey]: url }));
+
+                        const newItem: ItemDto = {
+                          id: itemId,
+                          listId: activeList.id,
+                          name: isUntitled ? UNTITLED_ITEM_NAME : rawName.slice(0, 200),
+                          isUntitled,
+                          note: null,
+                          unit: null,
+                          quantity: null,
+                          bought: null,
+                          checked: false,
+                          unavailable: false,
+                          position: maxPos + 1000,
+                          revision: 1,
+                          hasPhoto: true,
+                          photoRevision: 1,
+                          hasAudio: false,
+                          audioRevision: null,
+                          audioDurationMs: null,
+                        };
+                        setQuickInput('');
+                        await commitLocalMutation([...activeList.items, newItem]);
+                        await refreshAllSyncStates(cachePartition);
                       } catch (err) {
-                        setVoiceBanner(err instanceof Error ? err.message : 'Photo upload failed.');
+                        setVoiceBanner(err instanceof Error ? err.message : 'Photo could not be saved.');
                       }
                     }}
                   />
                   <button
                     type="button"
                     aria-label="Add item with photo"
-                    disabled={!online}
+                    data-testid="quick-photo-btn"
                     onClick={() => quickPhotoInputRef.current?.click()}
                   >
                     <Camera size={20} />
                   </button>
-                  {isWebSpeechSupported() && (
+                  {isAudioRecordingSupported() && (
                     <button
                       type="button"
-                      aria-label={voiceActive ? 'Stop voice dictation' : 'Voice dictation'}
-                      onClick={() => {
+                      aria-label={voiceActive ? 'Stop recording voice note' : 'Record voice note'}
+                      data-testid="quick-audio-btn"
+                      onClick={async () => {
                         if (voiceActive) {
                           voiceSessionRef.current?.stop();
-                          setVoiceActive(false);
                           return;
                         }
-                        if (!voiceDisclosed) {
-                          setVoiceBanner(
-                            'Browser speech recognition may send audio to your browser or OS provider. ListCub does not store audio.',
-                          );
-                          setVoiceDisclosed(true);
-                        }
+                        if (!activeList || !cachePartition) return;
+                        setVoiceBanner('');
+                        setRecordingMs(0);
                         setVoiceActive(true);
-                        voiceSessionRef.current = startVoiceDictation({
-                          onResult: (transcript) => {
-                            setQuickInput((prev) => (prev ? `${prev}, ${transcript}` : transcript));
+                        const session = await startAudioRecording({
+                          onTick: (ms) => setRecordingMs(ms),
+                          onComplete: async (result: AudioRecordingResult) => {
+                            voiceSessionRef.current = null;
+                            setVoiceActive(false);
+                            try {
+                              const itemId = generateId('itm');
+                              const rawName = quickInput.trim();
+                              const isUntitled = rawName.length === 0;
+                              const maxPos = activeList.items.reduce(
+                                (m, i) => Math.max(m, i.position),
+                                0,
+                              );
+
+                              await saveLocalMedia({
+                                partition: cachePartition,
+                                listId: activeList.id,
+                                itemId,
+                                kind: 'audio',
+                                action: 'put',
+                                pendingUpload: true,
+                                blob: result.blob,
+                                mime: result.mime,
+                                durationMs: result.durationMs,
+                              });
+                              const cacheKey = `${itemId}:1`;
+                              audioUrlsRef.current[cacheKey] = URL.createObjectURL(result.blob);
+
+                              const newItem: ItemDto = {
+                                id: itemId,
+                                listId: activeList.id,
+                                name: isUntitled ? UNTITLED_ITEM_NAME : rawName.slice(0, 200),
+                                isUntitled,
+                                note: null,
+                                unit: null,
+                                quantity: null,
+                                bought: null,
+                                checked: false,
+                                unavailable: false,
+                                position: maxPos + 1000,
+                                revision: 1,
+                                hasPhoto: false,
+                                photoRevision: null,
+                                hasAudio: true,
+                                audioRevision: 1,
+                                audioDurationMs: result.durationMs,
+                              };
+                              setQuickInput('');
+                              await commitLocalMutation([...activeList.items, newItem]);
+                              await refreshAllSyncStates(cachePartition);
+                              if (result.truncated) {
+                                setVoiceBanner(
+                                  'Voice note reached the 1-minute limit and was saved automatically.',
+                                );
+                              }
+                            } catch (err) {
+                              setVoiceBanner(
+                                err instanceof Error ? err.message : 'Could not save voice note.',
+                              );
+                            }
                           },
-                          onError: (msg) => setVoiceBanner(msg),
-                          onEnd: () => setVoiceActive(false),
+                          onError: (msg) => {
+                            voiceSessionRef.current = null;
+                            setVoiceActive(false);
+                            setVoiceBanner(msg);
+                          },
                         });
+                        if (session) {
+                          voiceSessionRef.current = session;
+                        } else {
+                          setVoiceActive(false);
+                        }
                       }}
                     >
                       {voiceActive ? <Square size={18} /> : <Mic size={20} />}
@@ -1632,6 +1968,7 @@ export function App() {
         photoUrl={
           editItem?.hasPhoto ? (photoUrls[`${editItem.id}:${editItem.photoRevision ?? 1}`] ?? null) : null
         }
+        isAudioPlaying={!!editItem && playingAudioItemId === editItem.id}
         canMoveUp={
           !!editItem && !!activeList && activeList.items.findIndex((i) => i.id === editItem.id) > 0
         }
@@ -1667,13 +2004,16 @@ export function App() {
 
           const purchasedNow = nextQty === null ? nextChecked : nextBought === nextQty;
           const nextUnavailable = purchasedNow ? false : editItem.unavailable;
+          const nextIsUntitled =
+            payload.name.trim() === '' ||
+            (editItem.isUntitled && payload.name === editItem.name);
 
           const updatedItems = activeList.items.map((i) =>
             i.id === editItem.id
               ? {
                   ...i,
-                  name: payload.name,
-                  isUntitled: false,
+                  name: nextIsUntitled ? UNTITLED_ITEM_NAME : payload.name,
+                  isUntitled: nextIsUntitled,
                   note: payload.note,
                   quantity: nextQty,
                   unit: payload.unit,
@@ -1695,22 +2035,121 @@ export function App() {
           await handleDeleteItem(editItem.id);
         }}
         onUploadPhoto={async (file) => {
-          if (!activeList || !editItem) return;
-          if (!online) throw new Error('Connect to the internet to upload photos.');
+          if (!activeList || !editItem || !cachePartition) return;
           const compressed = await compressPhotoFile(file);
-          await api.request(`/api/v1/lists/${activeList.id}/items/${editItem.id}/photo`, {
-            method: 'PUT',
-            rawBody: compressed.blob,
+          const nextRev = (editItem.photoRevision ?? 0) + 1;
+          await saveLocalMedia({
+            partition: cachePartition,
+            listId: activeList.id,
+            itemId: editItem.id,
+            kind: 'photo',
+            action: 'put',
+            pendingUpload: true,
+            blob: compressed.blob,
+            mime: compressed.mime,
           });
-          await openList(activeList.id, { forceRemote: true });
+          const cacheKey = `${editItem.id}:${nextRev}`;
+          const url = URL.createObjectURL(compressed.blob);
+          photoUrlsRef.current[cacheKey] = url;
+          setPhotoUrls((prev) => ({ ...prev, [cacheKey]: url }));
+
+          const updatedItem: ItemDto = {
+            ...editItem,
+            hasPhoto: true,
+            photoRevision: nextRev,
+          };
+          const updatedItems = activeList.items.map((i) =>
+            i.id === editItem.id ? updatedItem : i,
+          );
+          setEditItem(updatedItem);
+          await commitLocalMutation(updatedItems, { incrementPending: false });
+          await refreshAllSyncStates(cachePartition);
         }}
         onRemovePhoto={async () => {
-          if (!activeList || !editItem) return;
-          if (!online) throw new Error('Connect to the internet to remove photos.');
-          await api.request(`/api/v1/lists/${activeList.id}/items/${editItem.id}/photo`, {
-            method: 'DELETE',
+          if (!activeList || !editItem || !cachePartition) return;
+          if (editItem.isUntitled && !editItem.hasAudio) {
+            throw new Error('Add a name first before removing the only photo.');
+          }
+          await saveLocalMedia({
+            partition: cachePartition,
+            listId: activeList.id,
+            itemId: editItem.id,
+            kind: 'photo',
+            action: 'delete',
+            pendingUpload: true,
           });
-          await openList(activeList.id, { forceRemote: true });
+          const updatedItem: ItemDto = {
+            ...editItem,
+            hasPhoto: false,
+            photoRevision: null,
+          };
+          const updatedItems = activeList.items.map((i) =>
+            i.id === editItem.id ? updatedItem : i,
+          );
+          setEditItem(updatedItem);
+          await commitLocalMutation(updatedItems, { incrementPending: false });
+          await refreshAllSyncStates(cachePartition);
+        }}
+        onToggleAudioPlay={() => {
+          if (editItem) void togglePlayAudio(editItem);
+        }}
+        onSaveAudio={async (result) => {
+          if (!activeList || !editItem || !cachePartition) return;
+          if (playingAudioItemId === editItem.id) stopAudioPlayback();
+          const nextRev = (editItem.audioRevision ?? 0) + 1;
+          await saveLocalMedia({
+            partition: cachePartition,
+            listId: activeList.id,
+            itemId: editItem.id,
+            kind: 'audio',
+            action: 'put',
+            pendingUpload: true,
+            blob: result.blob,
+            mime: result.mime,
+            durationMs: result.durationMs,
+          });
+          const cacheKey = `${editItem.id}:${nextRev}`;
+          audioUrlsRef.current[cacheKey] = URL.createObjectURL(result.blob);
+
+          const updatedItem: ItemDto = {
+            ...editItem,
+            hasAudio: true,
+            audioRevision: nextRev,
+            audioDurationMs: result.durationMs,
+          };
+          const updatedItems = activeList.items.map((i) =>
+            i.id === editItem.id ? updatedItem : i,
+          );
+          setEditItem(updatedItem);
+          await commitLocalMutation(updatedItems, { incrementPending: false });
+          await refreshAllSyncStates(cachePartition);
+        }}
+        onRemoveAudio={async () => {
+          if (!activeList || !editItem || !cachePartition) return;
+          if (editItem.isUntitled && !editItem.hasPhoto) {
+            throw new Error('Add a name first before removing the only voice note.');
+          }
+          if (playingAudioItemId === editItem.id) stopAudioPlayback();
+          await saveLocalMedia({
+            partition: cachePartition,
+            listId: activeList.id,
+            itemId: editItem.id,
+            kind: 'audio',
+            action: 'delete',
+            pendingUpload: true,
+          });
+          const updatedItem: ItemDto = {
+            ...editItem,
+            hasAudio: false,
+            audioRevision: null,
+            audioDurationMs: null,
+          };
+          const updatedItems = activeList.items.map((i) =>
+            i.id === editItem.id ? updatedItem : i,
+          );
+          setEditItem(updatedItem);
+          await commitLocalMutation(updatedItems, { incrementPending: false });
+          await refreshAllSyncStates(cachePartition);
         }}
         onToggleUnavailable={async (next) => {
           if (!editItem) return;
@@ -1758,6 +2197,9 @@ export function App() {
               revision: 1,
               hasPhoto: false,
               photoRevision: null,
+              hasAudio: false,
+              audioRevision: null,
+              audioDurationMs: null,
             };
           });
           setQuickInput('');

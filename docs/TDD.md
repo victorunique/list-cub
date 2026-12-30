@@ -224,20 +224,22 @@ UPDATE instance SET public_rev = public_rev + 1 WHERE id = 1;
 
 ## 6. 本地优先、手动 Sync 与冲突自动合并
 
-对应 FR-SYNC-01～03。条目级操作（新增、编辑、勾选/改数量、滑动删除、排序、Finish shopping）全部本地优先写入 IndexedDB v2，不自动轮询或后台上传，仅在用户主动点击顶栏 **Sync** 按钮（及首次解锁加载）时与云端 Cloudflare D1 双向同步。
+对应 FR-SYNC-01～03。条目级操作（新增、编辑、勾选/改数量、滑动删除、排序、Finish shopping）以及**图片与语音录音**全部本地优先写入 IndexedDB v3，不自动轮询或后台上传，仅在用户主动点击顶栏 **Sync** 按钮（及首次解锁加载）时与云端 Cloudflare D1 双向同步。
 
-### 6.1 IndexedDB v2 分区存储与手动同步
+### 6.1 IndexedDB v3 分区存储与手动同步
 
 - **取消后台轮询**：完全移除 30 秒定时轮询及 `online` / `visibilitychange` / `pageshow` 自动同步，显著降低网络依赖与 Cloudflare Workers 请求消耗。
-- **分区存储结构（`DB_VERSION = 2`）**：
+- **分区存储结构（`DB_VERSION = 3`）**：
   - `lists`：当前本地工作快照（`ListSnapshotDto`）。
   - `baselines`：上次成功同步时的云端基准快照（作为三方合并的共同祖先 `base`）。
   - `sync_state`：记录每份清单的 `dirty` 标志、`pendingCount`、`bumpedRound` 以及持久化的冲突标记表 `conflicts: Record<itemId, ConflictMarker>`。
-- 服务工作线程只预缓存版本化静态资源和无数据外壳。`/api/` 与照片请求始终走网络，离线时由页面直接读取并修改本地 `lists` 快照。
+  - `media`：本地优先暂存与缓存图片和语音二进制（`StoredMediaRecord`，记录 `kind: 'photo' | 'audio'`、`action: 'put' | 'delete'`、`pendingUpload`、`blob`、`durationMs`）。
+- **语音条目约束**：`audios` 表（迁移 `0003_item_audio.sql`）与 `photos` 表并列并外键级联删除，单条限制 `<= 60s`（到达 1 分钟前端自动截断保存并提示，后端同样校验上限）且 `<= 512 KiB`；Worker HTML CSP 包含 `media-src 'self' blob:;` 支持行内 `<audio>` 播放；`GET / PUT / DELETE /api/v1/lists/:id/items/:itemId/audio` 与 `POST /api/v1/lists/:id/items/audio` 镜像照片路由。
+- 服务工作线程只预缓存版本化静态资源和无数据外壳。`/api/` 请求始终走网络，离线时由页面直接读取并修改本地 `lists` 与 `media`。
 
-### 6.2 三方快照合并（`src/domain/merge.ts`）
+### 6.2 三方快照合并（`src/domain/merge.ts`）与媒体刷新
 
-点击 **Sync** 时对所有脏清单及当前激活清单依次执行 `mergeListSnapshots(base, local, remote)`，原则上**不丢数据**：
+点击 **Sync** 时对所有脏清单及含待上传媒体的清单依次执行 `mergeListSnapshots(base, local, remote)`，原则上**不丢数据**；文字条目通过 `POST /api/v1/lists/:id/sync` 原子落库后，再依次将 `pendingUpload: true` 的本地图片和录音通过 `PUT`/`DELETE /photo` 与 `/audio` 同步至 D1 并更新基准快照：
 
 ```mermaid
 flowchart TD

@@ -83,6 +83,7 @@ export const finishOrClearSchema = z.object({
 export const syncItemPayloadSchema = z.object({
   id: z.string().min(1).max(64).regex(/^[A-Za-z0-9_-]+$/),
   name: z.string().trim().min(1).max(200),
+  isUntitled: z.boolean().optional().default(false),
   note: z.string().max(500).nullable().optional(),
   quantity: z.string().max(32).nullable().optional(),
   unit: z.string().trim().max(40).nullable().optional(),
@@ -149,6 +150,9 @@ export interface ItemDto {
   revision: number;
   hasPhoto: boolean;
   photoRevision: number | null;
+  hasAudio: boolean;
+  audioRevision: number | null;
+  audioDurationMs: number | null;
 }
 
 export interface ListSnapshotDto {

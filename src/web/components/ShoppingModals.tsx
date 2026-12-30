@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { ArrowDown, ArrowUp, Camera, ChevronDown, Minus, Plus, Trash2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ArrowDown, ArrowUp, Camera, ChevronDown, Mic, Minus, Pause, Play, Plus, Square, Trash2 } from 'lucide-react';
 import type { FinishPreviewDto, ItemDto, ListSnapshotDto } from '@contracts/index';
 import {
   PRESET_RETENTION_DAYS,
@@ -9,6 +9,13 @@ import {
   remainingMilli,
   type ParsedDraftItem,
 } from '@domain/index';
+import {
+  formatAudioDuration,
+  isAudioRecordingSupported,
+  startAudioRecording,
+  type AudioRecorderSession,
+  type AudioRecordingResult,
+} from '../lib/audio.js';
 import { Modal } from './Modal.js';
 import type { QueuedProgressOp } from '../offline/db.js';
 
@@ -275,6 +282,7 @@ export function FinishShoppingModal({
 export function EditItemModal({
   item,
   photoUrl,
+  isAudioPlaying,
   canMoveUp,
   canMoveDown,
   onClose,
@@ -282,11 +290,15 @@ export function EditItemModal({
   onDelete,
   onUploadPhoto,
   onRemovePhoto,
+  onToggleAudioPlay,
+  onSaveAudio,
+  onRemoveAudio,
   onToggleUnavailable,
   onMove,
 }: {
   item: ItemDto | null;
   photoUrl: string | null;
+  isAudioPlaying: boolean;
   canMoveUp: boolean;
   canMoveDown: boolean;
   onClose: () => void;
@@ -302,6 +314,9 @@ export function EditItemModal({
   onDelete: () => Promise<void>;
   onUploadPhoto: (file: File) => Promise<void>;
   onRemovePhoto: () => Promise<void>;
+  onToggleAudioPlay: () => void;
+  onSaveAudio: (recording: AudioRecordingResult) => Promise<void>;
+  onRemoveAudio: () => Promise<void>;
   onToggleUnavailable: (next: boolean) => Promise<void>;
   onMove: (dir: -1 | 1) => Promise<void>;
 }) {
@@ -314,6 +329,10 @@ export function EditItemModal({
   const [adjustedBought, setAdjustedBought] = useState('0');
   const [adjustedChecked, setAdjustedChecked] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [recordingMs, setRecordingMs] = useState(0);
+  const [audioNotice, setAudioNotice] = useState('');
+  const recorderRef = useRef<AudioRecorderSession | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -328,8 +347,14 @@ export function EditItemModal({
       setAdjustedBought(item.bought ?? '0');
       setAdjustedChecked(item.checked);
       setConfirmDelete(false);
+      setAudioNotice('');
       setError('');
     }
+    return () => {
+      recorderRef.current?.cancel();
+      recorderRef.current = null;
+      setRecording(false);
+    };
   }, [item]);
 
   if (!item) return null;
@@ -337,8 +362,8 @@ export function EditItemModal({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     const trimmedName = name.trim();
-    if (!trimmedName && !item!.hasPhoto) {
-      setError('Enter an item name or attach a photo.');
+    if (!trimmedName && !item!.hasPhoto && !item!.hasAudio) {
+      setError('Enter an item name, photo, or voice note.');
       return;
     }
     if (quantity.trim()) {
@@ -566,6 +591,127 @@ export function EditItemModal({
                 }}
               >
                 Remove photo
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Voice Note */}
+        <div className="pale-box" style={{ display: 'grid', gap: 10 }}>
+          <div className="spread">
+            <strong>Voice note</strong>
+            {isAudioRecordingSupported() && (
+              <div className="row" style={{ gap: 6 }}>
+                {recording ? (
+                  <>
+                    <span style={{ color: 'var(--danger)', fontWeight: 700, fontSize: 13 }}>
+                      {formatAudioDuration(recordingMs)} / 1:00
+                    </span>
+                    <button
+                      type="button"
+                      className="btn secondary"
+                      style={{ minHeight: 40, padding: '0 10px' }}
+                      onClick={() => {
+                        recorderRef.current?.cancel();
+                        recorderRef.current = null;
+                        setRecording(false);
+                      }}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn danger-btn"
+                      style={{ minHeight: 40, padding: '0 12px' }}
+                      onClick={() => recorderRef.current?.stop()}
+                    >
+                      <Square size={15} /> Stop
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    disabled={busy}
+                    style={{ minHeight: 40, padding: '0 12px' }}
+                    onClick={async () => {
+                      setError('');
+                      setAudioNotice('');
+                      setRecordingMs(0);
+                      setRecording(true);
+                      const session = await startAudioRecording({
+                        onTick: (ms) => setRecordingMs(ms),
+                        onComplete: async (result) => {
+                          recorderRef.current = null;
+                          setRecording(false);
+                          setBusy(true);
+                          try {
+                            await onSaveAudio(result);
+                            if (result.truncated) {
+                              setAudioNotice('Voice note reached the 1-minute limit and was saved automatically.');
+                            }
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : 'Could not save voice note.');
+                          } finally {
+                            setBusy(false);
+                          }
+                        },
+                        onError: (msg) => {
+                          recorderRef.current = null;
+                          setRecording(false);
+                          setError(msg);
+                        },
+                      });
+                      if (session) {
+                        recorderRef.current = session;
+                      } else {
+                        setRecording(false);
+                      }
+                    }}
+                  >
+                    <Mic size={18} />
+                    <span>{item.hasAudio ? 'Re-record' : 'Record'}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+          {audioNotice && (
+            <div className="warn-box" role="status">
+              {audioNotice}
+            </div>
+          )}
+          {item.hasAudio && (
+            <div className="spread">
+              <button
+                type="button"
+                className={`audio-play-btn${isAudioPlaying ? ' playing' : ''}`}
+                onClick={onToggleAudioPlay}
+              >
+                {isAudioPlaying ? <Pause size={16} /> : <Play size={16} />}
+                <span>{formatAudioDuration(item.audioDurationMs)}</span>
+              </button>
+              <button
+                type="button"
+                className="btn secondary danger-text"
+                disabled={busy || recording}
+                onClick={async () => {
+                  setBusy(true);
+                  setError('');
+                  try {
+                    await onRemoveAudio();
+                  } catch (err) {
+                    setError(
+                      err instanceof Error
+                        ? err.message
+                        : 'Add a name first before removing the only voice note.',
+                    );
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Remove audio
               </button>
             </div>
           )}
